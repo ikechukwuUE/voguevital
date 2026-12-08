@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VogueVital Medical CDSS — Clinical Decision Support</title>
+  <script>
+    (function() {
+      try {
+        if (localStorage.getItem('vv_theme') === 'light') {
+          document.documentElement.classList.add('light-theme');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/clinical_theme.css" />
+  <script src="/static/vendor/react.production.min.js"></script>
+  <script src="/static/vendor/react-dom.production.min.js"></script>
+  <script src="/static/vendor/htm.umd.js"></script>
+  <script src="/static/vendor/marked.min.js"></script>
+</head>
+<body>
+  <div id="root">
+    <div style="padding:32px;font-family:Inter,sans-serif;color:var(--text);">
+      VogueVital Medical CDSS — Clinical Decision Support Workspace Loading...
+    </div>
+  </div>
+  <script src="/static/js/voguevital_react.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+name: VogueVital Medical CDSS
+version: 1.0.0
+schema: v1
+mcpServers:
+  - name: voguevital-cdss
+    command: .venv/bin/python
+    args:
+      - 4_production_cdss_with_mcp/server.py
+      - --transport
+      - stdio
+    env:
+      PYTHONPATH: "."
