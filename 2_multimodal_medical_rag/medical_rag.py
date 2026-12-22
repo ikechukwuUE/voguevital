@@ -1,7 +1,6 @@
+import argparse
 import os
 from pathlib import Path
-from medical_embeddings import MedicalEmbeddingEncoder
-from rag_pipeline import MedicalRAGPipeline
 
 # ================================
 # Full RAG Pipeline for our CDSS
@@ -12,37 +11,62 @@ nstg_path = base_path.parent / "1_structured_medical_data" / "guidelines" / "nst
 epfl_path = base_path.parent / "1_structured_medical_data" / "guidelines" / "epfl" / "all_guidelines.jsonl"
 chroma_db_path = base_path.parent / "2_multimodal_medical_rag" / "chroma_db"
 
-encoder = MedicalEmbeddingEncoder(model_name="all-MiniLM-L6-v2")
-pipeline = MedicalRAGPipeline(encoder=encoder, content_key="clean_text")
+pipeline = None
 
 
-def index_building():
+def _get_pipeline():
+    global pipeline
+    if pipeline is None:
+        from rag_pipeline import MedicalRAGPipeline
+
+        pipeline = MedicalRAGPipeline(content_key="clean_text")
+    return pipeline
+
+
+def index_building(force_rebuild: bool = False, model_name: str | None = None):
+    from medical_embeddings import MedicalEmbeddingEncoder
+    from rag_pipeline import MedicalRAGPipeline
+
+    index_pipeline = MedicalRAGPipeline(
+        encoder=MedicalEmbeddingEncoder(model_name=model_name),
+        content_key="clean_text",
+        db_dir=chroma_db_path,
+    )
+
     # Load structured medical guidelines
     print("Loading structured medical guidelines...")
-    structured_medical_guidelines = pipeline.load_guidelines(nstg_path=nstg_path, epfl_path=epfl_path)
+    structured_medical_guidelines = index_pipeline.load_guidelines(
+        nstg_path=nstg_path,
+        epfl_path=epfl_path,
+    )
 
     # Build documents
     print("Building documents...")
-    documents = pipeline.build_documents(structured_medical_guidelines)
+    documents = index_pipeline.build_documents(structured_medical_guidelines)
 
     # Build index
     print("Building index...")
-    pipeline.build_index(documents)
+    index_pipeline.build_index(documents, force_rebuild=force_rebuild)
 
     # Verify index
     print("Verifying index...")
-    pipeline.verify_index()
+    index_pipeline.verify_index()
 
     print("Index building completed successfully!")
 
 
 def retrieval(query: str, title: str, filter: dict | None = None) -> None:
+    active_pipeline = _get_pipeline()
     print("Verifying medical guidelines vectors already exist...")
-    pipeline.verify_index()
+    active_pipeline.verify_index()
 
     print(f"Retrieving top results for query:{query}\\n\\n")
-    ids, docs, metas, dists = pipeline.retrieve_guidelines(query=query, top_k=5, where=filter)
-    pipeline.print_hits(ids, docs, metas, dists, title=title)
+    ids, docs, metas, dists = active_pipeline.retrieve_guidelines(
+        query=query,
+        top_k=5,
+        where=filter,
+    )
+    active_pipeline.print_hits(ids, docs, metas, dists, title=title)
 
 
 # ---- Testing our RAG system with different queries and with/without filter ----
@@ -59,14 +83,34 @@ title_3 = f"Demo 3: Testing the medical rag system with {filter_2}"
 title_4 = f"Demo 4: Testing the medical rag system with {filter_3}"
 
 if __name__ == "__main__":
-    # Always build the index to ensure it's up-to-date
-    # index_building()
+    parser = argparse.ArgumentParser(
+        description="Build or query the medical guideline vector index."
+    )
+    parser.add_argument("--build-index", action="store_true", help="Build the persisted vector index")
+    parser.add_argument(
+        "--force-rebuild",
+        action="store_true",
+        help="Replace the existing Chroma index before building",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("MEDICAL_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
+        help="SentenceTransformer model used for document and query embeddings",
+    )
+    args = parser.parse_args()
 
-    retrieval(query=query_1, title=title_1)
-    print("\n\n")
-    retrieval(query=query_1, title=title_2, filter=filter_1)
-    print("\n\n")
-    retrieval(query=query_1, title=title_3, filter=filter_2)
-    print("\n\n")
-    retrieval(query=query_1, title=title_4, filter=filter_3)
+    if args.force_rebuild and not args.build_index:
+        parser.error("--force-rebuild requires --build-index")
+
+    os.environ["MEDICAL_EMBEDDING_MODEL"] = args.model
+    if args.build_index:
+        index_building(force_rebuild=args.force_rebuild, model_name=args.model)
+    else:
+        retrieval(query=query_1, title=title_1)
+        print("\n\n")
+        retrieval(query=query_1, title=title_2, filter=filter_1)
+        print("\n\n")
+        retrieval(query=query_1, title=title_3, filter=filter_2)
+        print("\n\n")
+        retrieval(query=query_1, title=title_4, filter=filter_3)
 

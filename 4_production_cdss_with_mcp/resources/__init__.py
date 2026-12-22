@@ -7,6 +7,7 @@ from .guidelines_resource import (
     get_nstg_guideline,
     get_epfl_guideline,
     get_guideline_by_uri,
+    get_guideline_by_id,
 )
 from .schemas_resource import (
     get_schemas_catalog,
@@ -22,6 +23,7 @@ __all__ = [
     "get_nstg_guideline",
     "get_epfl_guideline",
     "get_guideline_by_uri",
+    "get_guideline_by_id",
     "get_schemas_catalog",
     "get_schema",
     "get_system_health",

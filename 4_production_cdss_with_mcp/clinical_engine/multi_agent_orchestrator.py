@@ -17,6 +17,7 @@ observability in the API and React UI.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 import logging
 import re
 import time
@@ -363,10 +364,10 @@ class MultiAgentClinicalOrchestrator:
         triage_report, evidence_bundle, specialist_report, safety_report = "", {"nstg": [], "epfl": []}, "", ""
         with ThreadPoolExecutor(max_workers=4) as pool:
             future_map = {
-                pool.submit(self._run_triage_analyst, query, context, specialty, use_llm): "triage",
-                pool.submit(self._run_evidence_retriever, query, specialty): "evidence",
-                pool.submit(self._run_specialty_consultant, query, context, specialty, use_llm): "specialist",
-                pool.submit(self._run_pharmacovigilance_auditor, query, specialty, use_llm): "safety",
+                pool.submit(copy_context().run, self._run_triage_analyst, query, context, specialty, use_llm): "triage",
+                pool.submit(copy_context().run, self._run_evidence_retriever, query, specialty): "evidence",
+                pool.submit(copy_context().run, self._run_specialty_consultant, query, context, specialty, use_llm): "specialist",
+                pool.submit(copy_context().run, self._run_pharmacovigilance_auditor, query, specialty, use_llm): "safety",
             }
             for fut in as_completed(future_map):
                 kind = future_map[fut]

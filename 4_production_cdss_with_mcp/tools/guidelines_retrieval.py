@@ -12,6 +12,8 @@ import math
 import re
 from typing import List, Dict, Any, Optional, Tuple
 
+from clinical_engine.guideline_store import guideline_store
+
 logger = logging.getLogger(__name__)
 
 # Base paths
@@ -114,20 +116,36 @@ class _GuidelineBM25Index:
     """
 
     def __init__(self) -> None:
-        self._signature: Optional[Tuple[int, int, float, int]] = None
+        self._signature: Optional[Tuple[int, int, float, int, float, int, int]] = None
         self._docs: List[Dict[str, Any]] = []
         self._tf: List[Counter] = []
         self._doc_lens: List[int] = []
         self._idf: Dict[str, float] = {}
         self._avgdl: float = 1.0
 
-    def _current_signature(self) -> Tuple[int, int, float, int]:
+    def _current_signature(self) -> Tuple[int, int, float, int, float, int, int]:
         nstg_n = sum(1 for _ in NSTG_RAW_DIR.glob("*.txt")) if NSTG_RAW_DIR.exists() else 0
         epfl_txt_n = sum(1 for _ in EPFL_RAW_DIR.glob("*.txt")) if EPFL_RAW_DIR.exists() else 0
+        nstg_json = NSTG_RAW_DIR.parent / "all_guidelines_complete.json"
+        if nstg_json.exists():
+            nstg_stat = nstg_json.stat()
+            nstg_mtime, nstg_size = nstg_stat.st_mtime, nstg_stat.st_size
+        else:
+            nstg_mtime, nstg_size = 0.0, 0
         if EPFL_JSONL.exists():
             st = EPFL_JSONL.stat()
-            return (nstg_n, epfl_txt_n, st.st_mtime, st.st_size)
-        return (nstg_n, epfl_txt_n, 0.0, 0)
+            epfl_mtime, epfl_size = st.st_mtime, st.st_size
+        else:
+            epfl_mtime, epfl_size = 0.0, 0
+        return (
+            nstg_n,
+            epfl_txt_n,
+            nstg_mtime,
+            nstg_size,
+            epfl_mtime,
+            epfl_size,
+            guideline_store.revision(),
+        )
 
     def _ensure_fresh(self) -> None:
         sig = self._current_signature()
@@ -135,31 +153,51 @@ class _GuidelineBM25Index:
             return
         self._build(sig)
 
-    def _build(self, sig: Tuple[int, int, float, int]) -> None:
+    def _build(self, sig: Tuple[int, int, float, int, float, int, int]) -> None:
         docs: List[Dict[str, Any]] = []
         tfs: List[Counter] = []
+        structured_by_title: Dict[str, List[Dict[str, Any]]] = {}
+        for record in _load_nstg_structured_records():
+            title_key = _normalize_title(
+                record.get("condition_name") or record.get("title") or ""
+            )
+            if title_key:
+                structured_by_title.setdefault(title_key, []).append(record)
+        structured_seen: Counter = Counter()
 
         # 1. Index NSTG 2022 raw text files
         if NSTG_RAW_DIR.exists():
-            for fp in NSTG_RAW_DIR.glob("*.txt"):
+            for fp in sorted(NSTG_RAW_DIR.glob("*.txt")):
                 try:
                     preview = fp.read_text(encoding="utf-8", errors="ignore")[:3000]
                 except Exception:
                     continue
                 title = fp.stem.replace("_", " ").title()
+                title_key = _normalize_title(fp.stem)
+                matching_records = structured_by_title.get(title_key, [])
+                structured_index = structured_seen[title_key]
+                structured_seen[title_key] += 1
+                structured_record = (
+                    matching_records[structured_index]
+                    if structured_index < len(matching_records)
+                    else None
+                )
+                structured_text = _format_structured_guideline(structured_record or {})
+                indexed_text = "\n".join(part for part in (preview, structured_text) if part)
                 title_toks = _tokenize(title)
-                body_toks = _tokenize(preview)
+                body_toks = _tokenize(indexed_text)
                 tf = Counter(body_toks)
                 for t in title_toks:
                     tf[t] += 3  # Title boost
                 docs.append({
                     "id": f"nstg_{fp.stem.lower().replace(' ', '_')}",
+                    "record_id": f"nstg-file:{fp.name}",
                     "title": title,
                     "dataset": "nstg",
                     "dataset_label": "🇳🇬 NSTG 2022 (Nigerian National)",
                     "source": "Nigerian Standard Treatment Guidelines (NSTG 2022)",
                     "jurisdiction": "Nigeria (National Standard)",
-                    "excerpt": preview.strip(),
+                    "excerpt": indexed_text.strip(),
                 })
                 tfs.append(tf)
 
@@ -173,7 +211,12 @@ class _GuidelineBM25Index:
                             continue
                         try:
                             rec = json.loads(line)
-                        except json.JSONDecodeError:
+                        except json.JSONDecodeError as exc:
+                            logger.warning(
+                                "Skipping malformed EPFL JSONL record at line %d: %s",
+                                idx + 1,
+                                exc,
+                            )
                             continue
                         raw_title = str(rec.get("title") or "").strip()
                         title = (
@@ -203,6 +246,7 @@ class _GuidelineBM25Index:
                         slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")
                         docs.append({
                             "id": f"epfl_{slug}_{idx}",
+                            "record_id": f"epfl-jsonl:{idx + 1}",
                             "title": title,
                             "dataset": "epfl",
                             "dataset_label": f"🌐 EPFL Global ({rec.get('source') or 'International'})",
@@ -232,6 +276,7 @@ class _GuidelineBM25Index:
                     tf[t] += 4
                 docs.append({
                     "id": f"epfl_{fp.stem.lower().replace(' ', '_')}",
+                    "record_id": f"epfl-file:{fp.name}",
                     "title": fp.stem.replace("_", " ").title(),
                     "dataset": "epfl",
                     "dataset_label": "🌐 EPFL Global Guideline",
@@ -240,6 +285,8 @@ class _GuidelineBM25Index:
                     "excerpt": preview.strip(),
                 })
                 tfs.append(tf)
+
+        docs, tfs = _apply_guideline_changes(docs, tfs)
 
         # Compute Okapi BM25 IDF across corpus
         n_docs = len(docs)
@@ -306,6 +353,131 @@ class _GuidelineBM25Index:
 
 
 _BM25_INDEX = _GuidelineBM25Index()
+_RAG_PIPELINE: Optional[Any] = None
+
+
+def _normalize_title(value: str) -> str:
+    value = re.sub(r"_\d+$", "", str(value).strip().lower())
+    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+
+def _load_nstg_structured_records() -> List[Dict[str, Any]]:
+    path = NSTG_RAW_DIR.parent / "all_guidelines_complete.json"
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Could not load structured NSTG records from %s: %s", path, exc)
+        return []
+    records = data.get("guidelines", []) if isinstance(data, dict) else data
+    return records if isinstance(records, list) else []
+
+
+def _format_structured_guideline(record: Dict[str, Any]) -> str:
+    parts = [
+        str(record.get("title") or ""),
+        str(record.get("condition_name") or ""),
+        str(record.get("introduction") or ""),
+    ]
+    pico = record.get("pico_elements") or {}
+    if isinstance(pico, dict):
+        parts.extend(
+            str(pico.get(key) or "")
+            for key in ("population", "intervention", "comparison", "outcome")
+        )
+    for key in (
+        "clinical_features",
+        "investigations",
+        "differential_diagnoses",
+        "complications",
+        "prevention",
+        "contraindications",
+        "safety_alerts",
+    ):
+        value = record.get(key) or []
+        if isinstance(value, list):
+            parts.extend(str(item) for item in value)
+        else:
+            parts.append(str(value))
+    treatment = record.get("treatment_plan") or {}
+    if isinstance(treatment, dict):
+        for value in treatment.values():
+            if isinstance(value, list):
+                parts.extend(str(item) for item in value)
+            elif value:
+                parts.append(str(value))
+    return " ".join(part for part in parts if part)
+
+
+def _guideline_text(record: Dict[str, Any]) -> str:
+    return str(record.get("full_text") or _format_structured_guideline(record))
+
+
+def _apply_guideline_changes(
+    docs: List[Dict[str, Any]],
+    tfs: List[Counter],
+) -> Tuple[List[Dict[str, Any]], List[Counter]]:
+    changes = guideline_store.list_changes()
+    effective_docs: List[Dict[str, Any]] = []
+    effective_tfs: List[Counter] = []
+    consumed = set()
+
+    for document, term_frequencies in zip(docs, tfs):
+        record_id = document.get("record_id", "")
+        change = changes.get(record_id)
+        if change and change["operation"] == "delete":
+            consumed.add(record_id)
+            continue
+        if change and change["operation"] == "upsert":
+            payload = change["payload"]
+            document = {
+                **document,
+                "title": payload.get("title") or payload.get("condition_name") or document["title"],
+                "source": payload.get("source") or document.get("source"),
+                "source_url": payload.get("source_url") or document.get("source_url"),
+                "excerpt": _guideline_text(payload)[:3000],
+            }
+            term_frequencies = Counter(_tokenize(document["excerpt"]))
+            for token in _tokenize(document["title"]):
+                term_frequencies[token] += 4
+            consumed.add(record_id)
+        effective_docs.append(document)
+        effective_tfs.append(term_frequencies)
+
+    for record_id, change in changes.items():
+        if record_id in consumed or change["operation"] != "upsert":
+            continue
+        payload = change["payload"]
+        title = payload.get("title") or payload.get("condition_name") or "Clinical Guideline"
+        excerpt = _guideline_text(payload)[:3000]
+        term_frequencies = Counter(_tokenize(excerpt))
+        for token in _tokenize(title):
+            term_frequencies[token] += 4
+        effective_docs.append({
+            "id": record_id.replace(":", "_"),
+            "record_id": record_id,
+            "title": title,
+            "dataset": change["dataset"],
+            "dataset_label": (
+                "🇳🇬 NSTG 2022 (Nigerian National)"
+                if change["dataset"] == "nstg"
+                else "🌐 EPFL Global"
+            ),
+            "source": payload.get("source") or (
+                "NSTG 2022" if change["dataset"] == "nstg" else "EPFL Global"
+            ),
+            "jurisdiction": (
+                "Nigeria (National Standard)"
+                if change["dataset"] == "nstg"
+                else "International / Global Practice"
+            ),
+            "source_url": payload.get("source_url"),
+            "excerpt": excerpt,
+        })
+        effective_tfs.append(term_frequencies)
+
+    return effective_docs, effective_tfs
 
 
 def search_clinical_guidelines(
@@ -317,21 +489,35 @@ def search_clinical_guidelines(
     Search clinical guidelines (Nigerian Standard Treatment Guidelines - NSTG and EPFL global datasets).
     Attempts vector retrieval via Chroma RAG first; falls back to cached Okapi BM25 + structured JSONL index.
     """
-    # 1. Attempt RAG vector retrieval if Chroma pipeline is operational
+    # Keep local changes visible until the persisted vectors include them.
     try:
+        if guideline_store.revision():
+            raise RuntimeError(
+                "Local guideline changes are active; using the refreshed BM25 index."
+            )
+        global _RAG_PIPELINE
         import sys
         if str(RAG_DIR) not in sys.path:
             sys.path.insert(0, str(RAG_DIR))
-        from rag_pipeline import MedicalRAGPipeline
 
-        pipeline = MedicalRAGPipeline()
+        if _RAG_PIPELINE is None:
+            from rag_pipeline import MedicalRAGPipeline
+
+            _RAG_PIPELINE = MedicalRAGPipeline()
+
+        _RAG_PIPELINE.verify_index()
         where_filter = {"dataset": dataset_filter} if dataset_filter else None
-        ids, docs, metas, dists = pipeline.retrieve_guidelines(query=query, top_k=top_k, where=where_filter)
+        ids, docs, metas, dists = _RAG_PIPELINE.retrieve_guidelines(
+            query=query,
+            top_k=top_k,
+            where=where_filter,
+        )
 
         results = []
         for i in range(len(ids)):
             results.append({
                 "id": ids[i],
+                "record_id": metas[i].get("record_id", ids[i]),
                 "title": metas[i].get("title", "Clinical Guideline"),
                 "dataset": metas[i].get("dataset", "nstg"),
                 "source": metas[i].get("source", "Standard Treatment Guidelines"),

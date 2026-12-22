@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import re
 import shutil
 import numpy as np
@@ -8,6 +9,9 @@ from typing import Any, Dict, List, Optional, Sequence
 from langchain_core.documents import Document
 from langchain_chroma import Chroma
 from medical_embeddings import MedicalEmbeddingEncoder
+
+logger = logging.getLogger(__name__)
+
 
 class MedicalRAGPipeline:
     """A simple retrieval pipeline for medical guideline documents."""
@@ -18,18 +22,32 @@ class MedicalRAGPipeline:
         content_key: str = "clean_text",
         db_dir: Optional[Path] = None,
     ) -> None:
-        self.encoder = encoder or MedicalEmbeddingEncoder()
+        self.encoder = encoder
         self.content_key = content_key
         self.db_dir = db_dir or Path(__file__).resolve().parent / "chroma_db"
         self.store_guidelines = None
         self._fallback_documents: List[Document] | None = None
 
+    def _get_encoder(self) -> MedicalEmbeddingEncoder:
+        if self.encoder is None:
+            self.encoder = MedicalEmbeddingEncoder()
+        return self.encoder
+
     def load_jsonl(self, path: Path) -> List[Dict[str, Any]]:
         documents: List[Dict[str, Any]] = []
         with path.open("r", encoding="utf-8") as file:
-            for line in file:
-                if line.strip():
+            for line_number, line in enumerate(file, 1):
+                if not line.strip():
+                    continue
+                try:
                     documents.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    logger.warning(
+                        "Skipping malformed JSONL record at %s:%d: %s",
+                        path,
+                        line_number,
+                        exc,
+                    )
         return documents
 
     def load_json(self, path: Path) -> Any:
@@ -42,14 +60,28 @@ class MedicalRAGPipeline:
         raise ValueError("Unsupported JSON structure for guideline data")
 
     def load_guidelines(self, nstg_path: Path, epfl_path: Path) -> List[Dict[str, Any]]:
-        nstg_data = self.load_json(nstg_path)
-        epfl_docs = self.load_jsonl(epfl_path)
-
         nstg_docs: List[Dict[str, Any]] = []
-        if isinstance(nstg_data, dict) and "guidelines" in nstg_data:
-            nstg_docs = nstg_data["guidelines"]
-        elif isinstance(nstg_data, list):
-            nstg_docs = nstg_data
+        epfl_docs: List[Dict[str, Any]] = []
+
+        if nstg_path.exists():
+            nstg_data = self.load_json(nstg_path)
+            if isinstance(nstg_data, dict) and "guidelines" in nstg_data:
+                nstg_docs = nstg_data["guidelines"]
+            elif isinstance(nstg_data, list):
+                nstg_docs = nstg_data
+        else:
+            logger.warning("NSTG guideline file is not available: %s", nstg_path)
+
+        if epfl_path.exists():
+            epfl_docs = self.load_jsonl(epfl_path)
+        else:
+            logger.warning("EPFL guideline file is not available: %s", epfl_path)
+
+        if not nstg_path.exists() and not epfl_path.exists():
+            raise FileNotFoundError(
+                f"Neither NSTG nor EPFL guideline data was found "
+                f"({nstg_path}, {epfl_path})."
+            )
 
         for d in nstg_docs:
             d.setdefault("_dataset", "nstg")
@@ -69,15 +101,11 @@ class MedicalRAGPipeline:
                     collection_name="medical_guidelines",
                     persist_directory=str(self.db_dir),
                 )
-            except BaseException as exc:
-                print(f"⚠️ Failed to initialize Chroma vector store at {self.db_dir}: {exc}")
-                print("🔄 Resetting the local Chroma persistence directory and retrying...")
-                shutil.rmtree(self.db_dir, ignore_errors=True)
-                self.db_dir.mkdir(parents=True, exist_ok=True)
-                self.store_guidelines = Chroma(
-                    collection_name="medical_guidelines",
-                    persist_directory=str(self.db_dir),
-                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to initialize Chroma vector store at {self.db_dir}; "
+                    "the existing index was left untouched."
+                ) from exc
         return self.store_guidelines
     
     def build_documents(self, raw_documents: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -105,8 +133,6 @@ class MedicalRAGPipeline:
                 Document(page_content=text, metadata=metadata_base)
             )
 
-            print("✅ medical docs:", len(prepared_documents))
-
         return prepared_documents
 
     def build_index(self, documents: List[Document], batch_size: int = 500, force_rebuild: bool = False) -> None:
@@ -121,7 +147,9 @@ class MedicalRAGPipeline:
 
         # 1. Generate all embeddings first
         print(f"Encoding {len(documents)} documents...")
-        all_embeddings = self.encoder.encode_texts([d.page_content for d in documents])
+        all_embeddings = self._get_encoder().encode_texts(
+            [d.page_content for d in documents]
+        )
         embeddings_list = all_embeddings.tolist()
 
         # 2. Process in batches to stay under the 5461 limit
@@ -173,8 +201,10 @@ class MedicalRAGPipeline:
             if collection is None:
                 print("⚠️ Medical guideline vector collection is not available yet.")
                 return self._fallback_keyword_search(query, top_k, where)
+            if collection.count() <= 0:
+                return self._fallback_keyword_search(query, top_k, where)
 
-            query_embedding = self.encoder.encode_query(query)
+            query_embedding = self._get_encoder().encode_query(query)
 
             result = collection.query(
                 query_embeddings=[query_embedding.tolist()],
@@ -215,6 +245,10 @@ class MedicalRAGPipeline:
 
         scored_docs: List[tuple[int, Document]] = []
         for document in self._fallback_documents:
+            if where and any(
+                document.metadata.get(key) != value for key, value in where.items()
+            ):
+                continue
             text = (document.page_content or "").lower()
             score = sum(1 for term in terms if term in text)
             if score > 0:

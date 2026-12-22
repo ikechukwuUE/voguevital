@@ -5,9 +5,11 @@ and the official FastMCP SDK integration.
 """
 import asyncio
 import json
+import tempfile
 import unittest
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 # Ensure root and package directory are in sys.path
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -43,6 +45,9 @@ from prompts import (
     get_prompts_catalog,
     render_prompt,
 )
+from clinical_engine.guideline_store import GuidelineOverlayStore
+from resources import guidelines_resource
+import server as server_module
 from server import mcp
 
 
@@ -114,6 +119,35 @@ class TestGuidelinesAndResources(unittest.TestCase):
         self.assertIn("uri", sample)
         self.assertTrue(sample["uri"].startswith("guidelines://nstg/"))
 
+    def test_summary_counts_unique_epfl_files_and_jsonl_records_like_catalog(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            nstg_dir = root / "nstg"
+            epfl_dir = root / "epfl"
+            nstg_dir.mkdir()
+            epfl_dir.mkdir()
+            (nstg_dir / "Malaria.txt").write_text("NSTG", encoding="utf-8")
+            (epfl_dir / "Asthma (WHO).txt").write_text("WHO guideline", encoding="utf-8")
+            (epfl_dir / "Hypertension (NICE).txt").write_text("NICE guideline", encoding="utf-8")
+            jsonl_path = epfl_dir / "all_guidelines.jsonl"
+            jsonl_path.write_text(
+                '{"title":"Asthma","source":"WHO"}\n'
+                '{"title":"COPD","source":"NICE"}\n',
+                encoding="utf-8",
+            )
+            with (
+                patch.object(guidelines_resource, "NSTG_RAW_DIR", nstg_dir),
+                patch.object(guidelines_resource, "EPFL_RAW_DIR", epfl_dir),
+                patch.object(guidelines_resource, "EPFL_JSONL", jsonl_path),
+                patch.object(guidelines_resource.guideline_store, "list_changes", return_value={}),
+            ):
+                summary = get_guidelines_summary()
+                catalog = get_guidelines_catalog()
+
+        self.assertEqual(summary["epfl_global_guidelines_count"], 3)
+        self.assertEqual(summary["total_clinical_guidelines"], catalog["total_conditions"])
+        self.assertEqual(catalog["total_conditions"], 4)
+
     def test_guideline_direct_read(self):
         res = get_nstg_guideline("acute-coronary-syndrome")
         self.assertNotIn("error", res)
@@ -139,11 +173,66 @@ class TestOfficialFastMCPSDK(unittest.TestCase):
 
     def test_fastmcp_tools_list(self):
         tools = asyncio.run(mcp.list_tools())
-        self.assertGreaterEqual(len(tools), 12)
+        self.assertEqual(len(tools), 24)
         tool_names = [t.name for t in tools]
         self.assertIn("calculate_hearts_score_tool", tool_names)
         self.assertIn("check_drug_interactions_tool", tool_names)
         self.assertIn("run_clinical_decision_support_tool", tool_names)
+        self.assertIn("list_guidelines_tool", tool_names)
+        self.assertIn("restore_guideline_tool", tool_names)
+        self.assertIn("list_external_mcp_tools_tool", tool_names)
+        self.assertIn("call_external_mcp_tool_tool", tool_names)
+        self.assertIn("search_clinical_trials_tool", tool_names)
+        self.assertIn("search_rxnorm_medications_tool", tool_names)
+        self.assertIn("search_fda_drug_labels_tool", tool_names)
+        self.assertIn("search_fda_adverse_event_signals_tool", tool_names)
+
+    def test_guideline_writes_are_disabled_by_default(self):
+        with self.assertRaisesRegex(PermissionError, "Guideline mutations are disabled"):
+            server_module._require_mcp_guideline_write(confirmed=True)
+
+    def test_mcp_guideline_crud_when_writes_are_opted_in(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = GuidelineOverlayStore(Path(temp_dir) / "guidelines.db")
+            with (
+                patch.object(server_module, "MCP_GUIDELINE_WRITES_ENABLED", True),
+                patch.object(server_module, "guideline_store", store),
+                patch.object(guidelines_resource, "guideline_store", store),
+            ):
+                created_result = asyncio.run(mcp.call_tool(
+                    "create_guideline_tool",
+                    {
+                        "dataset": "epfl",
+                        "guideline_json": json.dumps({
+                            "title": "MCP Managed Test",
+                            "full_text": "MCP guideline content.",
+                        }),
+                        "confirmed": True,
+                    },
+                ))
+                self.assertFalse(created_result.is_error)
+                record_id = created_result.structured_content["guideline"]["id"]
+
+                updated_result = asyncio.run(mcp.call_tool(
+                    "update_guideline_tool",
+                    {
+                        "record_id": record_id,
+                        "guideline_json": json.dumps({"title": "MCP Updated Test"}),
+                        "confirmed": True,
+                    },
+                ))
+                self.assertFalse(updated_result.is_error)
+                self.assertEqual(
+                    updated_result.structured_content["guideline"]["condition"],
+                    "MCP Updated Test",
+                )
+
+                deleted_result = asyncio.run(mcp.call_tool(
+                    "delete_guideline_tool",
+                    {"record_id": record_id, "confirmed": True},
+                ))
+                self.assertFalse(deleted_result.is_error)
+                self.assertEqual(store.get_change(record_id), None)
 
     def test_fastmcp_tools_call(self):
         res = asyncio.run(
@@ -161,6 +250,9 @@ class TestOfficialFastMCPSDK(unittest.TestCase):
         resources = asyncio.run(mcp.list_resources())
         uris = [str(r.uri) for r in resources]
         self.assertIn("guidelines://summary", uris)
+        templates = asyncio.run(mcp.list_resource_templates())
+        template_uris = [template.uri_template for template in templates]
+        self.assertIn("guidelines://record/{record_id}", template_uris)
 
         res_read = asyncio.run(mcp.read_resource("guidelines://summary"))
         content_text = res_read.contents[0].content

@@ -2,6 +2,7 @@
 (function () {
   const { useState, useEffect, useRef, useCallback } = React;
   const html = htm.bind(React.createElement);
+  let csrfToken = "";
 
   function cleanLatexMath(text) {
     // Convert inline/block LaTeX like $\geq 140/90$ into clean Unicode medical notation
@@ -46,7 +47,15 @@
   }
 
   async function apiJson(url, options) {
-    const res = await fetch(url, options);
+    const requestOptions = { ...options };
+    const method = String(requestOptions.method || "GET").toUpperCase();
+    const headers = new Headers(requestOptions.headers || {});
+    if (csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
+    requestOptions.headers = headers;
+    requestOptions.credentials = "same-origin";
+    const res = await fetch(url, requestOptions);
     const data = await res.json();
     if (!res.ok && data && data.message) {
       throw new Error(data.message);
@@ -306,42 +315,54 @@
       setLoading(true);
       setLiveTraces([]);
       try {
-        const resp = await fetch("/api/chat/stream", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: fullQuery, conversation_id: activeConvId || "" }),
-        });
-        if (!resp.ok || !resp.body) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = "";
-        let finalPayload = null;
+        let res;
+        if (window.location.hostname.endsWith(".trycloudflare.com")) {
+          const response = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+            body: JSON.stringify({ query: fullQuery, conversation_id: activeConvId || "" }),
+          });
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
+          res = payload;
+        } else {
+          const resp = await fetch("/api/chat/stream", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+            body: JSON.stringify({ query: fullQuery, conversation_id: activeConvId || "" }),
+          });
+          if (!resp.ok || !resp.body) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+          let finalPayload = null;
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const frames = buf.split("\n\n");
-          buf = frames.pop() || "";
-          for (const frame of frames) {
-            const evMatch = frame.match(/^event:\s*(\S+)/m);
-            const dataMatch = frame.match(/^data:\s*(.+)$/m);
-            if (!evMatch || !dataMatch) continue;
-            const evType = evMatch[1];
-            const payload = JSON.parse(dataMatch[1]);
-            if (evType === "agent") {
-              setLiveTraces((prev) => [...prev, payload]);
-            } else if (evType === "done") {
-              finalPayload = payload;
-            } else if (evType === "error") {
-              throw new Error(payload.message || "Streaming error");
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const frames = buf.split("\n\n");
+            buf = frames.pop() || "";
+            for (const frame of frames) {
+              const evMatch = frame.match(/^event:\s*(\S+)/m);
+              const dataMatch = frame.match(/^data:\s*(.+)$/m);
+              if (!evMatch || !dataMatch) continue;
+              const evType = evMatch[1];
+              const payload = JSON.parse(dataMatch[1]);
+              if (evType === "agent") {
+                setLiveTraces((prev) => [...prev, payload]);
+              } else if (evType === "done") {
+                finalPayload = payload;
+              } else if (evType === "error") {
+                throw new Error(payload.message || "Streaming error");
+              }
             }
           }
+          res = finalPayload || {};
         }
 
-        const res = finalPayload || {};
         if (res.conversation_id && res.conversation_id !== activeConvId) {
           onConversationChange(res.conversation_id);
         }
@@ -400,7 +421,7 @@
       try {
         const resp = await fetch("/api/voice/speak", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
           body: JSON.stringify({ text: spoken, voice: "diana" }),
         });
         if (resp.ok) {
@@ -502,7 +523,11 @@
             try {
               const fd = new FormData();
               fd.append("audio", blob, "voice.webm");
-              const resp = await fetch("/api/voice/transcribe", { method: "POST", body: fd });
+              const resp = await fetch("/api/voice/transcribe", {
+                method: "POST",
+                headers: { "X-CSRF-Token": csrfToken },
+                body: fd,
+              });
               const data = await resp.json();
               if (!resp.ok) throw new Error(data.message || "Transcription failed");
               const spoken = (data.text || "").trim();
@@ -555,7 +580,11 @@
     return html`
       <div className="ds-panel-stack">
         <div className="ds-section-header">
-          <h2>Clinical Consultation</h2>
+          <div className="ds-section-heading">
+            <span className="ds-section-eyebrow">Point-of-care workspace</span>
+            <h2>Clinical Consultation</h2>
+            <p className="ds-subtitle">Structured clinical reasoning, grounded in trusted guidance.</p>
+          </div>
           <div className="ds-inline-form">
             <button
               className=${`btn-secondary ${voiceMode ? "ds-voice-active" : ""}`}
@@ -606,7 +635,26 @@
           </div>
         `}
 
-        <div className="chat-feed" ref=${feedRef}>
+        <div className="chat-feed" ref=${feedRef} role="log" aria-live="polite" aria-label="Clinical consultation feed">
+          ${messages.length === 1 &&
+          !activeConvId &&
+          html`
+            <div className="vv-hero-card">
+              <div className="vv-hero-badge">6-Agent Clinical Board • FastMCP</div>
+              <h3 className="vv-hero-title">Ready for point-of-care clinical reasoning</h3>
+              <p className="ds-subtitle">
+                Grounded in <strong>🇳🇬 NSTG 2022</strong> & <strong>🌐 EPFL Global</strong>. Type a case, upload a lab report, or speak hands-free.
+              </p>
+              <div className="vv-hero-actions">
+                <button className="btn-secondary" onClick=${() => fileInputRef.current && fileInputRef.current.click()}>
+                  📎 Scan Lab / Report Image
+                </button>
+                <button className="btn-secondary" onClick=${toggleVoiceInput}>
+                  🎙️ Start Voice Consult
+                </button>
+              </div>
+            </div>
+          `}
           ${messages.map(
             (m, i) => html`
               <div key=${i} className=${`chat-message ${m.role}`}>
@@ -743,14 +791,16 @@
             }}
           />
           <button
-            className="btn-secondary"
+            className="btn-secondary ds-touch-btn"
+            aria-label="Upload lab or investigation report image"
             title="Upload lab or investigation report image"
             onClick=${() => fileInputRef.current && fileInputRef.current.click()}
           >
-            📎 Report
+            📎 <span className="hide-xs">Report</span>
           </button>
           <button
-            className=${`btn-secondary ${recording ? "ds-mic-recording" : ""}`}
+            className=${`btn-secondary ds-touch-btn ${recording ? "ds-mic-recording" : ""}`}
+            aria-label=${recording ? "Stop voice recording" : "Speak clinical presentation"}
             title="Speak clinical presentation (Whisper / Web Speech)"
             disabled=${transcribing}
             onClick=${toggleVoiceInput}
@@ -907,7 +957,7 @@
   // ---------------------------------------------------------------------------
   // 3. Knowledge Base
   // ---------------------------------------------------------------------------
-  function KnowledgeBaseView() {
+  function KnowledgeBaseView({ user }) {
     const [summary, setSummary] = useState(null);
     const [dataset, setDataset] = useState("all");
     const [search, setSearch] = useState("");
@@ -917,7 +967,12 @@
     const [offset, setOffset] = useState(0);
     const [selectedDoc, setSelectedDoc] = useState(null);
     const [loadingDoc, setLoadingDoc] = useState(false);
+    const [editorGuideline, setEditorGuideline] = useState(null);
+    const [editorIsNew, setEditorIsNew] = useState(false);
+    const [refreshVersion, setRefreshVersion] = useState(0);
+    const [kbMessage, setKbMessage] = useState("");
     const limit = 40;
+    const isAdmin = Boolean(user && user.is_admin);
 
     useEffect(() => {
       const t = setTimeout(() => {
@@ -930,8 +985,8 @@
     useEffect(() => {
       apiJson("/api/resources/read?uri=guidelines://summary")
         .then((res) => setSummary(res.content))
-        .catch(() => {});
-    }, []);
+        .catch((err) => setKbMessage(`Could not load guideline summary: ${err.message}`));
+    }, [refreshVersion]);
 
     useEffect(() => {
       const params = new URLSearchParams({
@@ -947,14 +1002,14 @@
           setCatalog(res.content.catalog || []);
           setTotalMatches(res.content.total_conditions || 0);
         })
-        .catch(() => {});
-    }, [dataset, debouncedSearch, offset]);
+        .catch((err) => setKbMessage(`Could not load guideline catalog: ${err.message}`));
+    }, [dataset, debouncedSearch, offset, refreshVersion]);
 
-    async function openGuideline(uri) {
+    async function openGuideline(recordId) {
       setLoadingDoc(true);
       try {
-        const res = await apiJson(`/api/resources/read?uri=${encodeURIComponent(uri)}`);
-        setSelectedDoc(res.content);
+        const res = await apiJson(`/api/guidelines/${encodeURIComponent(recordId)}`);
+        setSelectedDoc(res.guideline);
       } catch (err) {
         setSelectedDoc({ error: err.message });
       } finally {
@@ -962,10 +1017,61 @@
       }
     }
 
+    async function saveGuideline(payload) {
+      const creating = editorIsNew;
+      const url = creating
+        ? "/api/admin/guidelines"
+        : `/api/admin/guidelines/${encodeURIComponent(editorGuideline.id)}`;
+      const body = creating
+        ? { dataset: payload.dataset, guideline: payload.guideline }
+        : payload.guideline;
+      const result = await apiJson(url, {
+        method: creating ? "POST" : "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      setSelectedDoc(result.guideline);
+      setEditorGuideline(null);
+      setKbMessage(creating ? "Guideline added." : "Guideline updated.");
+      setRefreshVersion((version) => version + 1);
+    }
+
+    async function deleteGuideline() {
+      if (!selectedDoc || !selectedDoc.id) return;
+      if (!window.confirm(
+        `Remove "${selectedDoc.condition}" from the active guideline library? Original dataset files remain unchanged.`
+      )) return;
+      try {
+        await apiJson(`/api/admin/guidelines/${encodeURIComponent(selectedDoc.id)}`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm: true }),
+        });
+        setSelectedDoc(null);
+        setKbMessage("Guideline removed from the active library.");
+        setRefreshVersion((version) => version + 1);
+      } catch (err) {
+        setKbMessage(`Could not remove guideline: ${err.message}`);
+      }
+    }
+
     return html`
       <div className="ds-panel-stack">
         <div className="ds-section-header">
           <h2>Guidelines</h2>
+          ${isAdmin && html`
+            <button
+              className="btn-primary"
+              onClick=${() => {
+                setKbMessage("");
+                setEditorIsNew(true);
+                setEditorGuideline({
+                  dataset_id: dataset === "epfl" ? "epfl" : "nstg",
+                  record: { title: "", source: "", source_url: "", full_text: "" },
+                });
+              }}
+            >＋ Add guideline</button>
+          `}
           <input
             className="ds-input"
             style=${{ maxWidth: "320px" }}
@@ -984,6 +1090,8 @@
             <${MetricCard} label="🌐 EPFL Global" value=${summary.epfl_global_guidelines_count.toLocaleString()} accent="#8b5cf6" />
           </div>
         `}
+
+        ${kbMessage && html`<div className="ds-subtitle" role="status">${kbMessage}</div>`}
 
         <div className="ds-filter-pills">
           ${[
@@ -1019,9 +1127,9 @@
               ${catalog.map(
                 (item) => html`
                   <button
-                    key=${item.uri + item.condition}
-                    className=${`ds-kb-item ${selectedDoc && selectedDoc.uri === item.uri ? "active" : ""}`}
-                    onClick=${() => openGuideline(item.uri)}
+                    key=${item.id || item.uri + item.condition}
+                    className=${`ds-kb-item ${selectedDoc && selectedDoc.id === item.id ? "active" : ""}`}
+                    onClick=${() => openGuideline(item.id)}
                   >
                     <span className=${item.dataset === "nstg" ? "badge-nstg" : "badge-epfl"}>
                       ${item.dataset === "nstg" ? "NSTG" : "EPFL"}
@@ -1057,6 +1165,17 @@
                         >
                           Copy
                         </button>
+                        ${isAdmin && html`
+                          <button
+                            className="btn-secondary"
+                            onClick=${() => {
+                              setKbMessage("");
+                              setEditorIsNew(false);
+                              setEditorGuideline(selectedDoc);
+                            }}
+                          >Edit</button>
+                          <button className="btn-secondary" onClick=${deleteGuideline}>Remove</button>
+                        `}
                       </div>
                       <h3 style=${{ margin: "12px 0 16px" }}>${selectedDoc.condition}</h3>
                       <${ClinicalMessageBody} text=${selectedDoc.full_text || ""} />
@@ -1065,6 +1184,88 @@
               : html`<div className="ds-empty">Select a guideline to read.</div>`}
           </div>
         </div>
+        ${editorGuideline && html`
+          <${GuidelineEditorModal}
+            guideline=${editorGuideline}
+            isNew=${editorIsNew}
+            onClose=${() => setEditorGuideline(null)}
+            onSave=${saveGuideline}
+          />
+        `}
+      </div>
+    `;
+  }
+
+  function GuidelineEditorModal({ guideline, isNew, onClose, onSave }) {
+    const initial = guideline.record || {};
+    const [dataset, setDataset] = useState(guideline.dataset_id || "nstg");
+    const [title, setTitle] = useState(initial.title || guideline.condition || "");
+    const [source, setSource] = useState(initial.source || guideline.issuing_authority || "");
+    const [sourceUrl, setSourceUrl] = useState(initial.source_url || "");
+    const [fullText, setFullText] = useState(initial.full_text || guideline.full_text || "");
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+
+    async function submit(event) {
+      event.preventDefault();
+      setSaving(true);
+      setError("");
+      try {
+        await onSave({
+          dataset,
+          guideline: { title, source, source_url: sourceUrl, full_text: fullText },
+        });
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    return html`
+      <div className="ds-modal-backdrop" onClick=${onClose}>
+        <form
+          className="ds-modal ds-stack-sm vv-guideline-editor"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="guideline-editor-title"
+          onClick=${(event) => event.stopPropagation()}
+          onSubmit=${submit}
+        >
+          <h2 id="guideline-editor-title">${isNew ? "Add guideline" : "Edit guideline"}</h2>
+          ${isNew && html`
+            <label>
+              Dataset
+              <select className="ds-input" value=${dataset} onChange=${(event) => setDataset(event.target.value)}>
+                <option value="nstg">NSTG 2022</option>
+                <option value="epfl">EPFL Global</option>
+              </select>
+            </label>
+          `}
+          <label>
+            Title
+            <input className="ds-input" required maxlength="300" value=${title} onInput=${(event) => setTitle(event.target.value)} />
+          </label>
+          <label>
+            Source / issuing authority
+            <input className="ds-input" maxlength="300" value=${source} onInput=${(event) => setSource(event.target.value)} />
+          </label>
+          <label>
+            Source URL
+            <input className="ds-input" type="url" maxlength="2048" value=${sourceUrl} onInput=${(event) => setSourceUrl(event.target.value)} />
+          </label>
+          <label>
+            Guideline text
+            <textarea className="ds-textarea" required rows="12" maxlength="1000000" value=${fullText} onInput=${(event) => setFullText(event.target.value)}></textarea>
+          </label>
+          ${error && html`<div className="ds-error" role="alert">${error}</div>`}
+          <div className="ds-inline-form">
+            <button type="button" className="btn-secondary" onClick=${onClose}>Cancel</button>
+            <button type="submit" className="btn-primary" disabled=${saving}>
+              ${saving ? "Saving…" : "Save guideline"}
+            </button>
+          </div>
+        </form>
       </div>
     `;
   }
@@ -1228,6 +1429,18 @@
       clinical_signs_dvt: true, pe_most_likely: true, heart_rate: 108,
       immobilization_or_surgery: false, prior_dvt_or_pe: false, hemoptysis: false, active_malignancy: false,
     });
+    const [remoteCatalog, setRemoteCatalog] = useState(null);
+    const [remoteToolKey, setRemoteToolKey] = useState("");
+    const [remoteArguments, setRemoteArguments] = useState("{}");
+    const [remoteResult, setRemoteResult] = useState(null);
+    const [remoteMessage, setRemoteMessage] = useState("");
+    const [remoteLoading, setRemoteLoading] = useState(false);
+    const [confirmNoPhi, setConfirmNoPhi] = useState(false);
+    const [researchQuery, setResearchQuery] = useState("");
+    const [researchResult, setResearchResult] = useState(null);
+    const [researchMessage, setResearchMessage] = useState("");
+    const [researchLoading, setResearchLoading] = useState(false);
+    const [researchConfirmNoPhi, setResearchConfirmNoPhi] = useState(false);
 
     async function runTool(tool, argumentsObj) {
       try {
@@ -1241,6 +1454,91 @@
         setToolResult({ tool, error: err.message });
       }
     }
+
+    async function discoverRemoteTools() {
+      setRemoteLoading(true);
+      setRemoteMessage("");
+      try {
+        const catalog = await apiJson("/api/external-mcp/tools");
+        setRemoteCatalog(catalog);
+        const firstTool = catalog.tools && catalog.tools[0];
+        if (firstTool) {
+          setRemoteToolKey(`${firstTool.server_id}/${firstTool.name}`);
+        }
+      } catch (error) {
+        setRemoteMessage(`Could not connect to external MCP servers: ${error.message}`);
+      } finally {
+        setRemoteLoading(false);
+      }
+    }
+
+    async function callRemoteTool() {
+      const selectedTool = (remoteCatalog?.tools || []).find(
+        (tool) => `${tool.server_id}/${tool.name}` === remoteToolKey
+      );
+      if (!selectedTool) return;
+      let argumentsObj;
+      try {
+        argumentsObj = JSON.parse(remoteArguments);
+        if (!argumentsObj || Array.isArray(argumentsObj) || typeof argumentsObj !== "object") {
+          throw new Error("Arguments must be a JSON object.");
+        }
+      } catch (error) {
+        setRemoteMessage(`Invalid tool arguments: ${error.message}`);
+        return;
+      }
+      setRemoteLoading(true);
+      setRemoteMessage("");
+      setRemoteResult(null);
+      try {
+        const result = await apiJson("/api/external-mcp/call", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            server_id: selectedTool.server_id,
+            tool: selectedTool.name,
+            arguments: argumentsObj,
+            confirm_no_phi: confirmNoPhi,
+          }),
+        });
+        setRemoteResult(result);
+      } catch (error) {
+        setRemoteMessage(`External MCP call failed: ${error.message}`);
+      } finally {
+        setRemoteLoading(false);
+        setConfirmNoPhi(false);
+      }
+    }
+
+    async function runMCPResearch() {
+      if (!researchQuery.trim()) {
+        setResearchMessage("Enter a general research topic first.");
+        return;
+      }
+      setResearchLoading(true);
+      setResearchMessage("");
+      setResearchResult(null);
+      try {
+        const result = await apiJson("/api/mcp/research", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: researchQuery.trim(),
+            confirm_no_phi: researchConfirmNoPhi,
+          }),
+        });
+        setResearchResult(result);
+      } catch (error) {
+        setResearchMessage(`MCP research failed: ${error.message}`);
+      } finally {
+        setResearchLoading(false);
+        setResearchConfirmNoPhi(false);
+      }
+    }
+
+    const selectedRemoteTool = (remoteCatalog?.tools || []).find(
+      (tool) => `${tool.server_id}/${tool.name}` === remoteToolKey
+    );
 
     return html`
       <div className="ds-panel-stack">
@@ -1352,6 +1650,157 @@
             </button>
           </div>
         </div>
+
+        <div className="ds-card ds-stack-sm">
+          <h3>MCP Research Agent</h3>
+          <p className="ds-subtitle">
+            VogueVital discovers tools from its in-app FastMCP server, lets the configured model select
+            relevant sources, executes them through MCP, then synthesizes the results. No separate MCP
+            process or cloud deployment is needed.
+          </p>
+          <p className="ds-subtitle">
+            Available sources include VogueVital NSTG/EPFL guidelines, Europe PMC literature,
+            ClinicalTrials.gov, NLM RxNorm, FDA drug labels and aggregate FAERS signals, plus configured
+            remote MCPs such as Tavily. Public source/API use is free at standard limits; your configured
+            language-model provider may charge for inference.
+          </p>
+          <label className="ds-field">
+            General research topic (never enter a patient case)
+            <textarea
+              className="ds-textarea"
+              rows="3"
+              maxlength="500"
+              placeholder="e.g., Current evidence for inhaled corticosteroids in adult asthma"
+              value=${researchQuery}
+              onInput=${(event) => {
+                setResearchQuery(event.target.value);
+                setResearchConfirmNoPhi(false);
+              }}
+            ></textarea>
+          </label>
+          <label className="ds-check">
+            <input
+              type="checkbox"
+              checked=${researchConfirmNoPhi}
+              onChange=${(event) => setResearchConfirmNoPhi(event.target.checked)}
+            />
+            <span>
+              I confirm this is a general, non-identifying research query; it contains no patient details.
+            </span>
+          </label>
+          <button
+            className="btn-primary ds-full-btn"
+            disabled=${researchLoading || !researchConfirmNoPhi || !researchQuery.trim()}
+            onClick=${runMCPResearch}
+          >${researchLoading ? "Discovering tools and researching…" : "Run MCP research agent"}</button>
+          ${researchMessage && html`<div className="ds-error" role="alert">${researchMessage}</div>`}
+          ${researchResult && html`
+            <div className="ds-stack-sm" aria-live="polite">
+              <div className="ds-subtitle">
+                Discovered ${researchResult.tools_discovered} tools · called ${researchResult.tool_calls.length}
+              </div>
+              ${researchResult.tool_calls.map((call, index) => html`
+                <div key=${`${call.tool_id}-${index}`} className="ds-probe-row">
+                  <strong>${call.source}</strong>
+                  <span className="ds-subtitle"> · ${call.tool_id}</span>
+                </div>
+              `)}
+              <div className="ds-probe-row">
+                <strong>Research synthesis</strong>
+                <div className="ds-probe-excerpt">${researchResult.answer}</div>
+              </div>
+              <p className="ds-subtitle">${researchResult.sources_notice}</p>
+            </div>
+          `}
+        </div>
+
+        <div className="ds-card ds-stack-sm">
+          <div className="ds-section-header">
+            <h3>External MCP Evidence Sources</h3>
+            <button className="btn-secondary" disabled=${remoteLoading} onClick=${discoverRemoteTools}>
+              ${remoteLoading ? "Connecting…" : remoteCatalog ? "Refresh remote tools" : "Connect remote tools"}
+            </button>
+          </div>
+          <p className="ds-subtitle">
+            Tavily search and other explicitly configured remote MCP servers run only when requested.
+            External results are unverified and must be checked against primary sources.
+          </p>
+          ${remoteCatalog && html`
+            <div className="ds-stack-sm" aria-live="polite">
+              <div className="ds-subtitle">
+                ${remoteCatalog.tools.length} allowlisted tools discovered
+              </div>
+              ${(remoteCatalog.servers || []).map((server) => html`
+                <div key=${server.server_id} className="ds-probe-row">
+                  <strong>${server.label}</strong>
+                  <span className="ds-subtitle"> · ${server.status}</span>
+                  ${server.error && html`<div className="ds-error">${server.error}</div>`}
+                </div>
+              `)}
+            </div>
+          `}
+          ${remoteCatalog && remoteCatalog.tools.length > 0 && html`
+            <label className="ds-field">
+              External read-only tool
+              <select className="ds-input" value=${remoteToolKey} onChange=${(event) => {
+                setRemoteToolKey(event.target.value);
+                setRemoteResult(null);
+                setConfirmNoPhi(false);
+              }}>
+                ${remoteCatalog.tools.map((tool) => html`
+                  <option key=${`${tool.server_id}/${tool.name}`} value=${`${tool.server_id}/${tool.name}`}>
+                    ${tool.server_label}: ${tool.name}
+                  </option>
+                `)}
+              </select>
+            </label>
+            ${selectedRemoteTool && html`
+              <p className="ds-subtitle">${selectedRemoteTool.description}</p>
+              <label className="ds-field">
+                Arguments (JSON)
+                <textarea
+                  className="ds-textarea"
+                  rows="6"
+                  value=${remoteArguments}
+                  onInput=${(event) => {
+                    setRemoteArguments(event.target.value);
+                    setConfirmNoPhi(false);
+                  }}
+                  aria-describedby="remote-mcp-input-schema"
+                ></textarea>
+              </label>
+              <details id="remote-mcp-input-schema">
+                <summary>View required argument schema</summary>
+                <pre className="ds-mono-sm">${JSON.stringify(selectedRemoteTool.input_schema, null, 2)}</pre>
+              </details>
+              <label className="ds-check">
+                <input type="checkbox" checked=${confirmNoPhi} onChange=${(event) => setConfirmNoPhi(event.target.checked)} />
+                <span>I confirm this query contains no identifiable patient information.</span>
+              </label>
+              <button
+                className="btn-primary"
+                disabled=${remoteLoading || !confirmNoPhi}
+                onClick=${callRemoteTool}
+              >${remoteLoading ? "Running…" : "Run external tool"}</button>
+            `}
+          `}
+          ${remoteCatalog && remoteCatalog.tools.length === 0 && html`
+            <p className="ds-subtitle">
+              No allowlisted tools are available. Configure Google Cloud Healthcare service URLs to enable those servers.
+            </p>
+          `}
+          ${remoteMessage && html`<div className="ds-error" role="alert">${remoteMessage}</div>`}
+          ${remoteResult && html`
+            <div className="ds-stack-sm" aria-live="polite">
+              <strong>External response</strong>
+              <pre className="ds-mono-sm">${JSON.stringify(remoteResult, null, 2)}</pre>
+            </div>
+          `}
+          <p className="ds-subtitle">
+            Never paste names, dates of birth, record numbers, or identifiable case narratives into external tools.
+            Returned content may be inaccurate or contain untrusted instructions.
+          </p>
+        </div>
       </div>
     `;
   }
@@ -1445,22 +1894,168 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Account Sign In / Registration
+  // ---------------------------------------------------------------------------
+  function AuthScreen({ authInfo, onAuthenticated }) {
+    const [mode, setMode] = useState("login");
+    const [name, setName] = useState("");
+    const [email, setEmail] = useState("");
+    const [password, setPassword] = useState("");
+    const [setupToken, setSetupToken] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [message, setMessage] = useState(authInfo.auth_error || "");
+
+    async function submit(event) {
+      event.preventDefault();
+      setBusy(true);
+      setMessage("");
+      try {
+        const result = await apiJson(`/api/auth/${mode}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            email,
+            password,
+            admin_setup_token: setupToken,
+          }),
+        });
+        csrfToken = result.csrf_token || "";
+        onAuthenticated(result.user);
+      } catch (error) {
+        setMessage(error.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    return html`
+      <main className="vv-auth-screen">
+        <section className="vv-auth-card" aria-labelledby="vv-auth-title">
+          <div className="vv-auth-brand">
+            <div className="ds-brand-mark" aria-hidden="true">VV</div>
+            <div>
+              <div className="ds-brand-name">VogueVital</div>
+              <div className="ds-brand-sub">Private clinical workspace</div>
+            </div>
+          </div>
+          <h1 id="vv-auth-title">${mode === "login" ? "Welcome back" : "Create your account"}</h1>
+          <p>Sign in to access your saved cases and clinical tools.</p>
+          ${authInfo.google_enabled && html`
+            <a className="btn-secondary vv-google-signin" href="/auth/google">
+              Continue with Google
+            </a>
+          `}
+          ${authInfo.google_enabled && html`<div className="vv-auth-divider"><span>or use email</span></div>`}
+          <form className="vv-auth-form" onSubmit=${submit}>
+            ${mode === "register" && html`
+              <label>
+                Name
+                <input className="ds-input" autoComplete="name" required value=${name}
+                  onInput=${(event) => setName(event.target.value)} />
+              </label>
+            `}
+            <label>
+              Email
+              <input className="ds-input" type="email" autoComplete="email" required value=${email}
+                onInput=${(event) => setEmail(event.target.value)} />
+            </label>
+            <label>
+              Password ${mode === "register" && html`<span className="vv-auth-hint">(12 characters minimum)</span>`}
+              <input className="ds-input" type="password"
+                autoComplete=${mode === "login" ? "current-password" : "new-password"}
+                minLength=${mode === "register" ? 12 : undefined}
+                required value=${password} onInput=${(event) => setPassword(event.target.value)} />
+            </label>
+            ${mode === "register" && html`
+              <label>
+                Initial admin setup code <span className="vv-auth-hint">(deployment owner only)</span>
+                <input className="ds-input" type="password" autoComplete="off" value=${setupToken}
+                  onInput=${(event) => setSetupToken(event.target.value)} />
+              </label>
+            `}
+            ${message && html`<div className="vv-auth-message" role="alert">${message}</div>`}
+            <button className="btn-primary vv-auth-submit" type="submit" disabled=${busy}>
+              ${busy ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
+            </button>
+          </form>
+          ${authInfo.registration_open
+            ? html`
+              <p className="vv-auth-switch">
+                ${mode === "login" ? "New to VogueVital?" : "Already have an account?"}
+                <button className="vv-auth-link" type="button"
+                  onClick=${() => { setMode(mode === "login" ? "register" : "login"); setMessage(""); }}>
+                  ${mode === "login" ? "Create an account" : "Sign in"}
+                </button>
+              </p>
+            `
+            : mode === "login" && html`<p className="vv-auth-hint">Registration is currently closed.</p>`}
+        </section>
+      </main>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
   // 7. LLM Settings Modal
   // ---------------------------------------------------------------------------
-  function LlmSettingsModal({ onClose, onSaved }) {
-    const [provider, setProvider] = useState("nvidia");
+  function LlmSettingsModal({ onClose, onSaved, user }) {
+    const [provider, setProvider] = useState("auto");
     const [apiKey, setApiKey] = useState("");
     const [model, setModel] = useState("");
+    const [models, setModels] = useState([]);
+    const [privateKeyConfigured, setPrivateKeyConfigured] = useState(false);
+    const [privateKeyProvider, setPrivateKeyProvider] = useState("");
+    const [privateKeyUnreadable, setPrivateKeyUnreadable] = useState(false);
+    const [clearPrivateKey, setClearPrivateKey] = useState(false);
     const [statusMsg, setStatusMsg] = useState("");
+    const [catalogMsg, setCatalogMsg] = useState("");
     const [saving, setSaving] = useState(false);
+    const [loadingModels, setLoadingModels] = useState(false);
+    const [sharedProvider, setSharedProvider] = useState("auto");
+    const [sharedModel, setSharedModel] = useState("");
+    const [sharedApiKey, setSharedApiKey] = useState("");
+    const [clearSharedKey, setClearSharedKey] = useState(false);
+    const catalogProviders = ["groq", "gemini", "nvidia", "mistral"];
+
+    async function loadModels(forProvider, key = apiKey) {
+      if (!catalogProviders.includes(forProvider)) {
+        setModels([]);
+        setCatalogMsg("Enter a model ID for this provider.");
+        return;
+      }
+      setLoadingModels(true);
+      setCatalogMsg("");
+      try {
+        const result = await apiJson("/api/settings/llm/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider: forProvider, api_key: key }),
+        });
+        setModels(result.models || []);
+        setCatalogMsg(result.recommendation_note || "");
+      } catch (error) {
+        setModels([]);
+        setCatalogMsg(error.message);
+      } finally {
+        setLoadingModels(false);
+      }
+    }
 
     useEffect(() => {
       apiJson("/api/settings/llm")
         .then((res) => {
           if (res.active_provider && res.active_provider !== "none") setProvider(res.active_provider);
           if (res.model && res.model !== "none") setModel(res.model);
+          setPrivateKeyConfigured(Boolean(res.private_key_configured));
+          setPrivateKeyProvider(res.private_key_provider || "");
+          setPrivateKeyUnreadable(Boolean(res.private_key_unreadable));
+          setSharedProvider(res.shared_provider || "auto");
+          setSharedModel(res.shared_model || "");
+          if (catalogProviders.includes(res.active_provider)) {
+            loadModels(res.active_provider, "");
+          }
         })
-        .catch(() => {});
+        .catch((error) => setStatusMsg(`⚠️ Could not load LLM settings: ${error.message}`));
     }, []);
 
     async function saveSettings(testConn) {
@@ -1470,9 +2065,20 @@
         const res = await apiJson("/api/settings/llm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider, api_key: apiKey, model, test_connection: testConn }),
+          body: JSON.stringify({
+            provider,
+            api_key: apiKey,
+            model,
+            clear_private_key: clearPrivateKey,
+            test_connection: testConn,
+          }),
         });
         setStatusMsg(res.message || "Saved.");
+        setPrivateKeyConfigured(Boolean(res.private_key_configured));
+        setPrivateKeyProvider(res.private_key_configured ? provider : "");
+        setPrivateKeyUnreadable(false);
+        setApiKey("");
+        setClearPrivateKey(false);
         if (onSaved) onSaved();
       } catch (err) {
         setStatusMsg(`⚠️ ${err.message}`);
@@ -1481,24 +2087,168 @@
       }
     }
 
+    async function saveSharedSettings(testConn) {
+      setSaving(true);
+      setStatusMsg("");
+      try {
+        const result = await apiJson("/api/settings/llm/shared", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider: sharedProvider,
+            model: sharedModel,
+            api_key: sharedApiKey,
+            clear_key: clearSharedKey,
+            test_connection: testConn,
+          }),
+        });
+        setStatusMsg(result.message || "Shared defaults saved.");
+        setSharedApiKey("");
+        setClearSharedKey(false);
+        if (onSaved) onSaved();
+      } catch (error) {
+        setStatusMsg(`⚠️ ${error.message}`);
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    const selectedModelIsListed = models.some((item) => item.id === model);
     return html`
       <div className="ds-modal-backdrop" onClick=${onClose}>
-        <div className="ds-modal ds-stack-sm" onClick=${(e) => e.stopPropagation()}>
+        <div className="ds-modal ds-stack-sm vv-settings-modal" onClick=${(e) => e.stopPropagation()}>
           <div className="ds-section-header">
             <h3>LLM Settings</h3>
             <button className="btn-secondary" onClick=${onClose}>✕</button>
           </div>
-          <select className="ds-input" value=${provider} onChange=${(e) => setProvider(e.target.value)}>
-            <option value="nvidia">NVIDIA NIM</option>
-            <option value="mistral">Mistral AI</option>
-            <option value="openai">OpenAI</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="groq">Groq</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="ollama">Ollama (Local)</option>
-          </select>
-          <input className="ds-input" type="text" placeholder="Model override" value=${model} onInput=${(e) => setModel(e.target.value)} />
-          <input className="ds-input" type="password" placeholder="API Key (optional)" value=${apiKey} onInput=${(e) => setApiKey(e.target.value)} />
+          <label className="vv-settings-label">
+            Provider
+            <select className="ds-input" value=${provider} onChange=${(event) => {
+              const nextProvider = event.target.value;
+              setProvider(nextProvider);
+              setModel("");
+              setModels([]);
+              setCatalogMsg("");
+              setClearPrivateKey(false);
+              setPrivateKeyConfigured(privateKeyProvider === nextProvider);
+              if (catalogProviders.includes(nextProvider)) loadModels(nextProvider, apiKey);
+            }}>
+              <option value="auto">Automatic (server defaults)</option>
+              <option value="nvidia">NVIDIA NIM</option>
+              <option value="mistral">Mistral AI</option>
+              <option value="openai">OpenAI</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="groq">Groq</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="ollama">Ollama (Local)</option>
+            </select>
+          </label>
+          ${catalogProviders.includes(provider) && html`
+            <div className="vv-model-field">
+              <div className="vv-settings-label">
+                Model available to this provider key
+                <button className="ds-copy-btn" type="button" disabled=${loadingModels}
+                  onClick=${() => loadModels(provider, apiKey)}>
+                  ${loadingModels ? "Loading…" : "Refresh"}
+                </button>
+              </div>
+              <select className="ds-input" value=${model} onChange=${(event) => setModel(event.target.value)}>
+                <option value="">Provider default</option>
+                ${model && !selectedModelIsListed && html`
+                  <option value=${model}>Saved model: ${model}</option>
+                `}
+                ${models.map((item) => html`
+                  <option key=${item.id} value=${item.id}>
+                    ${item.recommended ? "🔥 " : ""}${item.name}${item.recommended ? " · Popular pick" : ""}
+                  </option>
+                `)}
+              </select>
+              ${catalogMsg && html`<p className="vv-auth-hint" role="status">${catalogMsg}</p>`}
+              <label className="vv-settings-label">
+                Custom model ID (optional)
+                <input className="ds-input" type="text" placeholder="Use a provider-listed model"
+                  value=${model} onInput=${(event) => setModel(event.target.value)} />
+              </label>
+            </div>
+          `}
+          ${!catalogProviders.includes(provider) && html`
+            <label className="vv-settings-label">
+              Model ID
+              <input className="ds-input" type="text" placeholder="Optional model override"
+                value=${model} onInput=${(event) => setModel(event.target.value)} />
+            </label>
+          `}
+          <label className="vv-settings-label">
+            Your private API key (optional)
+            <input className="ds-input" type="password" autoComplete="new-password"
+              placeholder=${privateKeyConfigured && privateKeyProvider === provider
+                ? "Saved privately · enter to replace"
+                : "Use admin-configured key if available"}
+              value=${apiKey} onInput=${(event) => { setApiKey(event.target.value); setClearPrivateKey(false); }} />
+          </label>
+          ${privateKeyConfigured && privateKeyProvider === provider && html`
+            <label className="vv-clear-key">
+              <input type="checkbox" checked=${clearPrivateKey}
+                onChange=${(event) => setClearPrivateKey(event.target.checked)} />
+              Remove my saved private key
+            </label>
+          `}
+          ${privateKeyUnreadable && privateKeyProvider === provider && html`
+            <p className="vv-auth-hint" role="alert">
+              The saved key cannot be decrypted with the current app secret. Enter a replacement key and Save,
+              or remove the saved key. The old key cannot be recovered without its original secret.
+            </p>
+          `}
+          <p className="vv-auth-hint">
+            Private keys are encrypted at rest. 🔥 marks curated popular picks—not verified pricing.
+            Free access and quotas vary by provider and account.
+          </p>
+          ${user && user.is_admin && html`
+            <details className="vv-admin-llm-settings">
+              <summary>Administrator: shared server defaults</summary>
+              <p className="vv-auth-hint">
+                These defaults are shared by users without a private key. Existing environment keys remain server-managed.
+              </p>
+              <label className="vv-settings-label">
+                Shared provider
+                <select className="ds-input" value=${sharedProvider}
+                  onChange=${(event) => setSharedProvider(event.target.value)}>
+                  <option value="auto">Automatic</option>
+                  <option value="nvidia">NVIDIA NIM</option>
+                  <option value="mistral">Mistral AI</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="groq">Groq</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="ollama">Ollama (Local)</option>
+                </select>
+              </label>
+              <label className="vv-settings-label">
+                Shared model override
+                <input className="ds-input" value=${sharedModel}
+                  onInput=${(event) => setSharedModel(event.target.value)} />
+              </label>
+              <label className="vv-settings-label">
+                Shared API key
+                <input className="ds-input" type="password" autoComplete="new-password"
+                  placeholder="Leave blank to keep current server key" value=${sharedApiKey}
+                  onInput=${(event) => { setSharedApiKey(event.target.value); setClearSharedKey(false); }} />
+              </label>
+              ${sharedProvider !== "auto" && html`
+                <label className="vv-clear-key">
+                  <input type="checkbox" checked=${clearSharedKey}
+                    onChange=${(event) => setClearSharedKey(event.target.checked)} />
+                  Clear this provider’s shared key from the config file
+                </label>
+              `}
+              <div className="ds-inline-form" style=${{ justifyContent: "flex-end" }}>
+                <button className="btn-secondary" disabled=${saving}
+                  onClick=${() => saveSharedSettings(false)}>Save shared defaults</button>
+                <button className="btn-primary" disabled=${saving}
+                  onClick=${() => saveSharedSettings(true)}>Save & Test</button>
+              </div>
+            </details>
+          `}
           ${statusMsg && html`<div className="ds-impact-box">${statusMsg}</div>`}
           <div className="ds-inline-form" style=${{ justifyContent: "flex-end" }}>
             <button className="btn-secondary" disabled=${saving} onClick=${() => saveSettings(false)}>Save</button>
@@ -1598,6 +2348,13 @@
   // App Shell
   // ---------------------------------------------------------------------------
   function App() {
+    const [authLoading, setAuthLoading] = useState(true);
+    const [authInfo, setAuthInfo] = useState({
+      google_enabled: false,
+      registration_open: true,
+      auth_error: "",
+    });
+    const [currentUser, setCurrentUser] = useState(null);
     const [tab, setTab] = useState("consultation");
     const [lightTheme, setLightTheme] = useState(() => {
       try {
@@ -1610,19 +2367,82 @@
     const [corpusCount, setCorpusCount] = useState(null);
     const [showSettings, setShowSettings] = useState(false);
     const [showCmd, setShowCmd] = useState(false);
+    const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+    const [showIntro, setShowIntro] = useState(() => {
+      try {
+        return sessionStorage.getItem("vv_intro_seen") !== "true";
+      } catch {
+        return false;
+      }
+    });
+    const [introText, setIntroText] = useState("");
+    const [introExiting, setIntroExiting] = useState(false);
     const [conversations, setConversations] = useState([]);
     const [activeConvId, setActiveConvId] = useState(null);
+
+    useEffect(() => {
+      apiJson("/api/auth/session")
+        .then((result) => {
+          csrfToken = result.csrf_token || "";
+          setAuthInfo(result);
+          setCurrentUser(result.user || null);
+        })
+        .catch((error) => {
+          setAuthInfo((previous) => ({ ...previous, auth_error: error.message }));
+        })
+        .finally(() => setAuthLoading(false));
+    }, []);
+
+    const dismissIntro = useCallback(() => {
+      setIntroExiting(true);
+      window.setTimeout(() => setShowIntro(false), 320);
+    }, []);
+
+    useEffect(() => {
+      if (!showIntro) return;
+
+      try {
+        sessionStorage.setItem("vv_intro_seen", "true");
+      } catch {}
+
+      const greeting = "VogueVital — Your AI clinical assistant";
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      let typeTimer;
+
+      if (reducedMotion) {
+        setIntroText(greeting);
+      } else {
+        let visibleLength = 0;
+        typeTimer = window.setInterval(() => {
+          visibleLength += 1;
+          setIntroText(greeting.slice(0, visibleLength));
+          if (visibleLength >= greeting.length) window.clearInterval(typeTimer);
+        }, 34);
+      }
+
+      const exitTimer = window.setTimeout(() => setIntroExiting(true), reducedMotion ? 350 : 2600);
+      const removeTimer = window.setTimeout(() => setShowIntro(false), reducedMotion ? 650 : 3000);
+      return () => {
+        window.clearInterval(typeTimer);
+        window.clearTimeout(exitTimer);
+        window.clearTimeout(removeTimer);
+      };
+    }, [showIntro]);
 
     useEffect(() => {
       const onKey = (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
           e.preventDefault();
           setShowCmd((v) => !v);
+        } else if (e.key === "Escape") {
+          setShowCmd(false);
+          setMobileMenuOpen(false);
+          if (showIntro) dismissIntro();
         }
       };
       window.addEventListener("keydown", onKey);
       return () => window.removeEventListener("keydown", onKey);
-    }, []);
+    }, [dismissIntro, showIntro]);
 
     const selectConversation = useCallback((id) => {
       setActiveConvId(id);
@@ -1655,9 +2475,14 @@
     }, []);
 
     useEffect(() => {
-      loadLlmInfo();
-      loadConversations();
-    }, [loadLlmInfo, loadConversations]);
+      if (currentUser) {
+        loadLlmInfo();
+        loadConversations();
+      } else {
+        setConversations([]);
+        setActiveConvId(null);
+      }
+    }, [currentUser, loadLlmInfo, loadConversations]);
 
     useEffect(() => {
       const root = document.documentElement;
@@ -1674,34 +2499,84 @@
     }, [lightTheme]);
 
     const navItems = [
-      ["consultation", "🩺 Consult"],
-      ["qa", "💬 Q&A"],
-      ["knowledge", "📚 Guidelines"],
-      ["news", "📰 News & AI"],
-      ["calculators", "🧮 Calculators"],
-      ["telemetry", "📊 Telemetry"],
+      ["consultation", "🩺", "Consult"],
+      ["qa", "💬", "Q&A"],
+      ["knowledge", "📚", "Guidelines"],
+      ["news", "📰", "News"],
+      ["calculators", "🧮", "Tools"],
+      ["telemetry", "📊", "Telemetry"],
     ];
+
+    const switchTab = useCallback((id) => {
+      setTab(id);
+      setMobileMenuOpen(false);
+    }, []);
+
+    if (authLoading) {
+      return html`<main className="vv-auth-screen" aria-live="polite">
+        <p className="vv-auth-loading">Loading your secure workspace…</p>
+      </main>`;
+    }
+
+    if (!currentUser) {
+      return html`<${AuthScreen}
+        authInfo=${authInfo}
+        onAuthenticated=${(user) => {
+          setCurrentUser(user);
+          setAuthInfo((previous) => ({ ...previous, user }));
+        }}
+      />`;
+    }
 
     return html`
       <div className="ds-workspace">
-        <aside className="ds-sidebar">
+        ${showIntro &&
+        html`
+          <div className=${`vv-intro-overlay ${introExiting ? "is-exiting" : ""}`}>
+            <section className="vv-intro-card" aria-label="VogueVital introduction">
+              <div className="vv-intro-mark" aria-hidden="true">VV</div>
+              <div className="vv-intro-copy">
+                <span className="vv-intro-label">Clinical intelligence · Point of care</span>
+                <h1 className="vv-intro-title" aria-hidden="true">${introText}</h1>
+                <span className="vv-intro-sr" role="status">VogueVital — Your AI clinical assistant</span>
+                <p>Clear, evidence-guided support for the moments that matter.</p>
+              </div>
+              <button className="vv-intro-skip" onClick=${dismissIntro}>Skip intro</button>
+            </section>
+          </div>
+        `}
+
+        <a href="#vv-main-content" className="vv-skip-link">Skip to main content</a>
+
+        ${mobileMenuOpen &&
+        html`<div className="vv-drawer-backdrop" onClick=${() => setMobileMenuOpen(false)} aria-hidden="true"></div>`}
+
+        <aside className=${`ds-sidebar ${mobileMenuOpen ? "open" : ""}`} aria-label="Workspace navigation">
           <div className="ds-brand">
             <div className="ds-brand-mark">VV</div>
-            <div>
+            <div style=${{ flex: 1 }}>
               <div className="ds-brand-name">VogueVital</div>
-              <div className="ds-brand-sub">CDSS • FastMCP</div>
+              <div className="ds-brand-sub">Clinical AI • FastMCP</div>
             </div>
+            <button
+              className="vv-mobile-close"
+              aria-label="Close navigation menu"
+              onClick=${() => setMobileMenuOpen(false)}
+            >
+              ✕
+            </button>
           </div>
 
-          <nav className="ds-nav">
+          <nav className="ds-nav" aria-label="Primary sections">
             ${navItems.map(
-              ([id, label]) => html`
+              ([id, icon, label]) => html`
                 <button
                   key=${id}
+                  aria-current=${tab === id ? "page" : undefined}
                   className=${`ds-nav-btn ${tab === id ? "active" : ""}`}
-                  onClick=${() => setTab(id)}
+                  onClick=${() => switchTab(id)}
                 >
-                  ${label}
+                  <span aria-hidden="true">${icon}</span> ${label}
                 </button>
               `
             )}
@@ -1712,9 +2587,10 @@
               <span>Recent Cases</span>
               <button
                 className="ds-copy-btn"
+                aria-label="Start new clinical case"
                 onClick=${() => {
                   selectConversation(null);
-                  setTab("consultation");
+                  switchTab("consultation");
                 }}
               >
                 + New
@@ -1727,15 +2603,24 @@
                     (c) => html`
                       <div
                         key=${c.id}
+                        role="button"
+                        tabIndex="0"
                         className=${`ds-history-item ${activeConvId === c.id ? "active" : ""}`}
                         onClick=${() => {
                           selectConversation(c.id);
-                          setTab("consultation");
+                          switchTab("consultation");
+                        }}
+                        onKeyDown=${(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            selectConversation(c.id);
+                            switchTab("consultation");
+                          }
                         }}
                       >
                         <span className="ds-history-title" title=${c.title}>${c.title}</span>
                         <button
                           className="ds-history-del"
+                          aria-label=${`Delete case ${c.title}`}
                           title="Delete case"
                           onClick=${(e) => deleteConversation(e, c.id)}
                         >
@@ -1748,6 +2633,21 @@
           </div>
 
           <div className="ds-sidebar-footer">
+            <div className="vv-user-strip">
+              <span title=${currentUser.email}>${currentUser.name || currentUser.email}</span>
+              <button className="vv-auth-link" onClick=${async () => {
+                try {
+                  await apiJson("/api/auth/logout", { method: "POST" });
+                  csrfToken = "";
+                  const authResult = await apiJson("/api/auth/session");
+                  csrfToken = authResult.csrf_token || "";
+                  setCurrentUser(null);
+                  setAuthInfo(authResult);
+                } catch (error) {
+                  console.error("Sign out failed:", error);
+                }
+              }}>Sign out</button>
+            </div>
             <div className="ds-status-card">
               <div className="ds-status-dot"></div>
               <div className="ds-status-text">
@@ -1755,28 +2655,62 @@
                 <div className="ds-mono-sm">${llmInfo.model || "—"}</div>
               </div>
             </div>
-            <button className="btn-secondary" style=${{ width: "100%" }} onClick=${() => setShowSettings(true)}>⚙️ LLM</button>
-            <button className="btn-secondary" style=${{ width: "100%" }} onClick=${() => setLightTheme((v) => !v)}>
-              ${lightTheme ? "🌙 Dark" : "☀️ Light"}
-            </button>
+            <div className="ds-footer-btns">
+              <button className="btn-secondary" onClick=${() => setShowSettings(true)}>⚙️ LLM</button>
+              <button className="btn-secondary" onClick=${() => setLightTheme((v) => !v)}>
+                ${lightTheme ? "🌙 Dark" : "☀️ Light"}
+              </button>
+            </div>
           </div>
         </aside>
 
         <div className="ds-content-col">
           <header className="ds-topbar">
             <div className="ds-topbar-badges">
+              <button
+                className="vv-hamburger"
+                aria-label="Open navigation menu"
+                aria-expanded=${mobileMenuOpen}
+                onClick=${() => setMobileMenuOpen(true)}
+              >
+                ☰
+              </button>
               <span className="badge-nstg">🇳🇬 NSTG 2022</span>
               <span className="badge-epfl">🌐 EPFL Global</span>
               ${corpusCount !== null &&
-              html`<span className="ds-topbar-meta">${corpusCount.toLocaleString()} Guidelines</span>`}
+              html`<span className="ds-topbar-meta hide-xs">${corpusCount.toLocaleString()} Guidelines</span>`}
             </div>
             <div className="ds-inline-form">
-              <button className="ds-copy-btn" onClick=${() => setShowCmd(true)}>⌘K Search</button>
-              <span className="ds-topbar-meta">FastMCP • 12 Tools</span>
+              <button
+                className="vv-search-trigger"
+                aria-label="Search cases, guidelines, and tools"
+                title="Search cases, guidelines, and tools (Ctrl/Cmd+K)"
+                onClick=${() => setShowCmd(true)}
+              >
+                <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                  <circle cx="8.5" cy="8.5" r="5.5"></circle>
+                  <path d="m12.5 12.5 4 4"></path>
+                </svg>
+                <span className="hide-xs">Search</span>
+              </button>
+              <span className="ds-topbar-meta hide-sm">In-app FastMCP • optional remote MCP</span>
             </div>
           </header>
 
-          <main className="ds-main">
+          <main id="vv-main-content" className="ds-main" tabIndex="-1">
+            ${(tab === "consultation" || tab === "qa" || tab === "calculators") &&
+            html`
+              <aside className="vv-safety-note" aria-label="Clinical and privacy guidance">
+                <p>
+                  <strong>Clinical safety</strong>
+                  AI guidance can be incomplete. Verify critical recommendations against current guidance and local protocols.
+                </p>
+                <p>
+                  <strong>Privacy</strong>
+                  Remove names, medical record numbers, and other direct identifiers from case text and uploaded reports.
+                </p>
+              </aside>
+            `}
             ${tab === "consultation" &&
             html`<${ConsultationView}
               activeConvId=${activeConvId}
@@ -1784,15 +2718,35 @@
               onConversationsUpdated=${loadConversations}
             />`}
             ${tab === "qa" && html`<${MedicalQaView} />`}
-            ${tab === "knowledge" && html`<${KnowledgeBaseView} />`}
+            ${tab === "knowledge" && html`<${KnowledgeBaseView} user=${currentUser} />`}
             ${tab === "news" && html`<${MedicalNewsView} />`}
             ${tab === "calculators" && html`<${CalculatorsView} />`}
             ${tab === "telemetry" && html`<${TelemetryView} />`}
           </main>
         </div>
 
+        <nav className="vv-bottom-nav" aria-label="Mobile quick navigation">
+          ${navItems.slice(0, 5).map(
+            ([id, icon, label]) => html`
+              <button
+                key=${`m-${id}`}
+                aria-current=${tab === id ? "page" : undefined}
+                className=${`vv-bottom-btn ${tab === id ? "active" : ""}`}
+                onClick=${() => switchTab(id)}
+              >
+                <span className="vv-bottom-icon" aria-hidden="true">${icon}</span>
+                <span className="vv-bottom-label">${label}</span>
+              </button>
+            `
+          )}
+        </nav>
+
         ${showSettings &&
-        html`<${LlmSettingsModal} onClose=${() => setShowSettings(false)} onSaved=${loadLlmInfo} />`}
+        html`<${LlmSettingsModal}
+          user=${currentUser}
+          onClose=${() => setShowSettings(false)}
+          onSaved=${loadLlmInfo}
+        />`}
         ${showCmd &&
         html`<${CommandPalette}
           onClose=${() => setShowCmd(false)}

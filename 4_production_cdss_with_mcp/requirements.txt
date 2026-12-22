@@ -1,6 +1,11 @@
 # Requirements for VogueVital FastMCP & Web Application
+-r ../2_multimodal_medical_rag/requirements.txt
 fastmcp>=0.1.0
-mcp>=1.0.0
+mcp>=2.0.0
+httpx2>=2.0.0
+google-auth>=2.0.0
+flask>=3.0.0
 gradio>=4.0.0
 pydantic>=2.0.0
 requests>=2.28.0
+cryptography>=41.0.0

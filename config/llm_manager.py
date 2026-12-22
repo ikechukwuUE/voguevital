@@ -17,12 +17,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import requests
 
 logger = logging.getLogger("VogueVital-LLMManager")
+
+_user_llm_settings: ContextVar[Optional[Dict[str, str]]] = ContextVar(
+    "voguevital_user_llm_settings", default=None
+)
 
 CONFIG_PATH = Path(__file__).resolve().parent / "llm_config.json"
 
@@ -101,12 +107,32 @@ def save_llm_config(data: Dict[str, Any]) -> bool:
         return False
 
 
+@contextmanager
+def use_user_llm_settings(settings: Optional[Dict[str, str]]) -> Iterator[None]:
+    """Apply one authenticated user's provider preferences for the current request."""
+    token = _user_llm_settings.set(settings)
+    try:
+        yield
+    finally:
+        _user_llm_settings.reset(token)
+
+
 def get_active_provider_and_key() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
     Determine the active LLM provider, API key, and model name.
     Checks environment variables first, then config/llm_config.json.
     """
     cfg = load_llm_config()
+    user_settings = _user_llm_settings.get()
+    if user_settings and user_settings.get("provider") not in {"", "auto", None}:
+        provider = user_settings["provider"]
+        key = user_settings.get("api_key") or cfg.get(f"{provider}_api_key")
+        key = key or os.environ.get(f"{provider.upper()}_API_KEY")
+        if provider == "nvidia":
+            key = key or os.environ.get("NVIDIA_NIM_API_KEY") or os.environ.get("NVIDIA_API_KEY")
+        model = user_settings.get("model") or DEFAULT_MODELS.get(provider)
+        return provider, key, model
+
     active = cfg.get("active_provider", "auto")
     custom_model = cfg.get("custom_model")
 

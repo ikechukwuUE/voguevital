@@ -45,7 +45,8 @@ class ConversationMemory:
                     title TEXT NOT NULL,
                     specialty TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    owner_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,6 +60,16 @@ class ConversationMemory:
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
                 """
+            )
+            columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(conversations)").fetchall()
+            }
+            if "owner_id" not in columns:
+                conn.execute("ALTER TABLE conversations ADD COLUMN owner_id TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_owner_updated "
+                "ON conversations(owner_id, updated_at DESC)"
             )
 
     @staticmethod
@@ -75,14 +86,17 @@ class ConversationMemory:
                 clean = after
         return (clean[:58] + "...") if len(clean) > 58 else (clean or "New Clinical Case")
 
-    def create_conversation(self, title: Optional[str] = None) -> Dict[str, Any]:
+    def create_conversation(
+        self, title: Optional[str] = None, owner_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         conv_id = uuid.uuid4().hex[:12]
         now = self._now_iso()
         resolved_title = (title or "New Clinical Case").strip()[:80]
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO conversations (id, title, specialty, created_at, updated_at) VALUES (?, ?, '', ?, ?)",
-                (conv_id, resolved_title, now, now),
+                "INSERT INTO conversations (id, title, specialty, created_at, updated_at, owner_id) "
+                "VALUES (?, ?, '', ?, ?, ?)",
+                (conv_id, resolved_title, now, now, owner_id),
             )
         return {
             "id": conv_id,
@@ -91,30 +105,39 @@ class ConversationMemory:
             "created_at": now,
             "updated_at": now,
             "message_count": 0,
+            "owner_id": owner_id,
         }
 
-    def list_conversations(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_conversations(
+        self, limit: int = 50, owner_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
+            query = """
                 SELECT c.id, c.title, c.specialty, c.created_at, c.updated_at,
                        COUNT(m.id) AS message_count
                 FROM conversations c
                 LEFT JOIN messages m ON m.conversation_id = c.id
-                GROUP BY c.id
-                ORDER BY c.updated_at DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+                """
+            if owner_id is not None:
+                query += " WHERE c.owner_id = ?"
+            query += " GROUP BY c.id ORDER BY c.updated_at DESC LIMIT ?"
+            params = (owner_id, limit) if owner_id is not None else (limit,)
+            rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
-    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+    def get_conversation(
+        self, conv_id: str, owner_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            c_row = conn.execute(
-                "SELECT id, title, specialty, created_at, updated_at FROM conversations WHERE id = ?",
-                (conv_id,),
-            ).fetchone()
+            query = (
+                "SELECT id, title, specialty, created_at, updated_at, owner_id "
+                "FROM conversations WHERE id = ?"
+            )
+            params = [conv_id]
+            if owner_id is not None:
+                query += " AND owner_id = ?"
+                params.append(owner_id)
+            c_row = conn.execute(query, params).fetchone()
             if not c_row:
                 return None
             m_rows = conn.execute(
@@ -155,19 +178,23 @@ class ConversationMemory:
         text: str,
         agent_trace: Optional[List[Dict[str, Any]]] = None,
         specialty: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         now = self._now_iso()
         trace_json = json.dumps(agent_trace or [], ensure_ascii=False)
         with self._lock, self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, title FROM conversations WHERE id = ?", (conv_id,)
+                "SELECT id, title, owner_id FROM conversations WHERE id = ?", (conv_id,)
             ).fetchone()
             if not existing:
                 conn.execute(
-                    "INSERT INTO conversations (id, title, specialty, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (conv_id, self._derive_title(text), specialty or "", now, now),
+                    "INSERT INTO conversations (id, title, specialty, created_at, updated_at, owner_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (conv_id, self._derive_title(text), specialty or "", now, now, owner_id),
                 )
             else:
+                if owner_id is not None and existing["owner_id"] != owner_id:
+                    raise PermissionError("Conversation does not belong to this account.")
                 # Auto-title on first user message if still default
                 if role == "user" and existing["title"] in ("New Clinical Case", ""):
                     conn.execute(
@@ -203,14 +230,35 @@ class ConversationMemory:
             "created_at": now,
         }
 
-    def delete_conversation(self, conv_id: str) -> bool:
+    def delete_conversation(
+        self, conv_id: str, owner_id: Optional[str] = None
+    ) -> bool:
         with self._lock, self._connect() as conn:
-            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            query = "DELETE FROM conversations WHERE id = ?"
+            params = [conv_id]
+            if owner_id is not None:
+                query += " AND owner_id = ?"
+                params.append(owner_id)
+            cur = conn.execute(query, params)
             return cur.rowcount > 0
 
-    def build_context_summary(self, conv_id: str, max_messages: int = 8) -> str:
+    def claim_legacy_conversations(self, owner_id: str) -> int:
+        """Assign ownerless pre-account conversations to the initial admin."""
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE conversations SET owner_id = ? WHERE owner_id IS NULL",
+                (owner_id,),
+            )
+            return cursor.rowcount
+
+    def build_context_summary(
+        self,
+        conv_id: str,
+        max_messages: int = 8,
+        owner_id: Optional[str] = None,
+    ) -> str:
         """Build concise prior-turn clinical context for follow-up queries."""
-        conv = self.get_conversation(conv_id)
+        conv = self.get_conversation(conv_id, owner_id=owner_id)
         if not conv or not conv["messages"]:
             return ""
         recent = conv["messages"][-max_messages:]

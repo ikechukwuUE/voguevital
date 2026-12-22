@@ -5,9 +5,14 @@ Contains the original LLM extraction pipeline
 and the fast merge_guidelines function to stitch PICO data with raw JSON.
 """
 
+import io
 import json
 import logging
+import shutil
+import tempfile
 import time
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 from datetime import datetime
@@ -19,7 +24,45 @@ from pydantic import ValidationError
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from medical_schemas import Guideline, EvidenceLevel, RecommendationGrade, PICOElements
-from config.llm_manager import get_llm_instance
+from config.llm_manager import call_llm
+
+NSTG_DATASET_ARCHIVE_URL = (
+    "https://github.com/Aybee5/nigeria-clinical-guidelines-dataset/"
+    "archive/refs/heads/main.zip"
+)
+
+
+def _normalize_clinical_features(items: Any) -> List[str]:
+    if not isinstance(items, list):
+        return [str(items)] if items else []
+
+    features: List[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            features.append(str(item))
+            continue
+
+        raw_features = item.get("features", [])
+        if isinstance(raw_features, list):
+            feature_text = ", ".join(str(feature) for feature in raw_features)
+        else:
+            feature_text = str(raw_features) if raw_features else ""
+        feature_type = str(item.get("type") or "").strip()
+        features.append(f"{feature_type}: {feature_text}" if feature_type else feature_text)
+
+    return [feature for feature in features if feature]
+
+
+def _normalize_optional_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        text = "; ".join(str(item) for item in value if item)
+        return text or None
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
 
 # =================================================================================
 # ORIGINAL LLM EXTRACTION PIPELINE (COMMENTED OUT)
@@ -30,23 +73,28 @@ class NSTGProcessor:
 
     def __init__(
         self,
-        nstg_source_dir: str = str(ROOT_DIR / "docs" / "nigerian-clinical" / "processed_json"),
+        nstg_source_dir: Optional[str] = None,
         output_dir: str = str(ROOT_DIR / "guidelines" / "nstg"), 
-        llm_model: str = "mistral-large-latest",
+        llm_model: Optional[str] = None,
         llm_max_retries: int = 3,
+        llm_delay_seconds: float = 12.0,
         evidence_level: EvidenceLevel = EvidenceLevel.LEVEL_B,
         recommendation_grade: RecommendationGrade = RecommendationGrade.CLASS_I,
     ):
-        self.source_dir = Path(nstg_source_dir)
+        self._use_default_source_dir = nstg_source_dir is None
+        self.source_dir = Path(
+            nstg_source_dir
+            or self.ROOT_DIR / "docs" / "nigerian-clinical" / "processed_json"
+        )
         self.output_dir = Path(output_dir)
         self.llm_model = llm_model
         self.max_retries = llm_max_retries
+        self.llm_delay_seconds = llm_delay_seconds
         self.evidence_level = evidence_level
         self.recommendation_grade = recommendation_grade
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.logger = self._setup_logger()
-        self._llm = None
 
     def _setup_logger(self):
         logger = logging.getLogger("NSTGProcessor")
@@ -57,35 +105,15 @@ class NSTGProcessor:
             logger.addHandler(handler)
         return logger
 
-    @property
-    def llm(self):
-        if self._llm is None:
-            self._llm = get_llm_instance(self.llm_model)
-        return self._llm
-
     def _call_llm(self, system_msg: str, user_msg: str) -> str:
-        prompt = f"System message: {system_msg}\n\nUser message: {user_msg}\n\nAssistant:\n"
-        
-        while True:
-            try:
-                if hasattr(self.llm, "invoke"):
-                    resp = self.llm.invoke(prompt)
-                else:
-                    resp = self.llm(prompt)
-                    
-                if hasattr(resp, "content"):
-                    return resp.content
-                if hasattr(resp, "text"):
-                    return resp.text
-                return str(resp)
-                
-            except Exception as e:
-                error_str = str(e).lower()
-                if "429" in error_str or "rate limit" in error_str:
-                    self.logger.warning("API Rate Limit hit. Pausing for 15 seconds before trying again...")
-                    time.sleep(15)
-                else:
-                    raise e
+        response = call_llm(
+            prompt=user_msg,
+            system_prompt=system_msg,
+            temperature=0.1,
+            max_tokens=1024,
+            model=self.llm_model,
+        )
+        return response.strip()
 
     def _pico_prompts(self, condition_name: str, clinical_features: str, treatment: str):
         sys_msg = '''You are a clinical informatics expert. Extract PICO elements from this Nigerian clinical guideline.
@@ -169,11 +197,67 @@ class NSTGProcessor:
             outcome="Clinical improvement"
         )
 
-    def process_all(self):
-        json_files = list(self.source_dir.glob("*.json"))
+    def _download_source_files(self) -> None:
+        self.logger.info(
+            "No local NSTG JSON files found. Downloading processed_json from the "
+            "NSTG dataset repository..."
+        )
+        self.source_dir.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            with urllib.request.urlopen(NSTG_DATASET_ARCHIVE_URL, timeout=60) as response:
+                archive_data = response.read()
+
+            with tempfile.TemporaryDirectory(prefix="nstg-processed-json-") as temp_dir:
+                staged_dir = Path(temp_dir)
+                with zipfile.ZipFile(io.BytesIO(archive_data)) as archive:
+                    members = sorted(
+                        name
+                        for name in archive.namelist()
+                        if Path(name).parent.name == "processed_json"
+                        and Path(name).suffix.lower() == ".json"
+                    )
+                    if not members:
+                        raise RuntimeError(
+                            "The downloaded NSTG archive contains no processed_json files."
+                        )
+
+                    for member in members:
+                        target = staged_dir / Path(member).name
+                        with archive.open(member) as source, target.open("wb") as output:
+                            shutil.copyfileobj(source, output)
+
+                self.source_dir.mkdir(parents=True, exist_ok=True)
+                for staged_file in staged_dir.glob("*.json"):
+                    shutil.copy2(staged_file, self.source_dir / staged_file.name)
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise RuntimeError(
+                f"Could not download NSTG processed JSON files from "
+                f"{NSTG_DATASET_ARCHIVE_URL}: {exc}"
+            ) from exc
+
+        self.logger.info(
+            "Downloaded %s NSTG JSON files to %s.",
+            len(list(self.source_dir.glob("*.json"))),
+            self.source_dir,
+        )
+
+    def _get_source_files(self) -> List[Path]:
+        json_files = sorted(self.source_dir.glob("*.json"))
+        if not json_files and self._use_default_source_dir:
+            self._download_source_files()
+            json_files = sorted(self.source_dir.glob("*.json"))
+        return json_files
+
+    def process_all(self) -> bool:
+        json_files = self._get_source_files()
         if not json_files:
-            self.logger.error(f"No files found in {self.source_dir}. Aborting.")
-            return
+            self.logger.error(
+                "No JSON files found in %s. Restore the processed_json dataset or "
+                "pass its directory as nstg_source_dir.",
+                self.source_dir,
+            )
+            return False
 
         self.logger.info(f"Starting processing of {len(json_files)} guidelines...")
         valid_guidelines = []
@@ -194,7 +278,9 @@ class NSTGProcessor:
                     condition_name=condition,
                     introduction=data.get("introduction", ""),
                     pico_elements=pico,
-                    clinical_features=data.get("clinical_features", []),
+                    clinical_features=_normalize_clinical_features(
+                        data.get("clinical_features", [])
+                    ),
                     investigations=data.get("investigations", []),
                     treatment_plan={
                         "goals": treat_data.get("goals", []),
@@ -207,8 +293,8 @@ class NSTGProcessor:
                     prevention=data.get("prevention", []),
                     evidence_level=self.evidence_level,
                     recommendation_grade=self.recommendation_grade,
-                    source="NSTG 2022 - CC BY 4.0",
-                    source_url="[https://github.com/chisomrutherford/nigeria-clinical-guidelines-dataset](https://github.com/chisomrutherford/nigeria-clinical-guidelines-dataset)"
+                    source="NSTG 2022",
+                    source_url="https://github.com/Aybee5/nigeria-clinical-guidelines-dataset",
                 )
 
                 valid_guidelines.append(Guideline.model_validate(guideline.model_dump()))
@@ -216,10 +302,12 @@ class NSTGProcessor:
             except Exception as e:
                 self.logger.error(f"Fatal error processing {file_path.name}: {e}")
 
-            time.sleep(12) 
+            if self.llm_delay_seconds > 0:
+                time.sleep(self.llm_delay_seconds)
 
         self._save_results(valid_guidelines)
         self.logger.info(f"Pipeline complete! Processed {len(valid_guidelines)} guidelines successfully.")
+        return bool(valid_guidelines)
 
     def _save_results(self, guidelines: List[Guideline]):
         if not guidelines:
@@ -238,19 +326,17 @@ class NSTGProcessor:
 # FAST MERGE SCRIPT (ACTIVE)
 # =================================================================================
 
-    def merge_guidelines():
-        # Setup paths relative to this script
-        base_dir = Path(__file__).resolve().parent
-        old_guidelines_path = base_dir / "guidelines" / "nstg" / "all_guidelines.json"
-        raw_json_dir = base_dir / "docs" / "nigerian-clinical" / "processed_json"
-        output_path = base_dir / "guidelines" / "nstg" / "all_guidelines_complete.json"
+    def merge_guidelines(self) -> Path:
+        old_guidelines_path = self.output_dir / "all_guidelines.json"
+        output_path = self.output_dir / "all_guidelines_complete.json"
 
         if not old_guidelines_path.exists():
-            print(f"ERROR: Cannot find the extracted PICO data at {old_guidelines_path}")
-            print("Please ensure you moved the file from the duplicate folder.")
-            return
+            raise FileNotFoundError(
+                f"Cannot find extracted PICO data at {old_guidelines_path}. "
+                "Run process_all() successfully before merging."
+            )
 
-        print("Loading expensive PICO data...")
+        self.logger.info("Loading extracted PICO data...")
         with open(old_guidelines_path, 'r', encoding='utf-8') as f:
             old_data = json.load(f)
         
@@ -258,9 +344,12 @@ class NSTGProcessor:
         pico_map = {item['title']: item['pico_elements'] for item in old_data['guidelines']}
 
         valid_guidelines = []
-        raw_files = list(raw_json_dir.glob("*.json"))
+        raw_files = self._get_source_files()
         
-        print(f"Merging {len(raw_files)} raw files with PICO data...")
+        if not raw_files:
+            raise FileNotFoundError(f"No source JSON files found in {self.source_dir}.")
+
+        self.logger.info("Merging %s raw files with PICO data...", len(raw_files))
         
         for file_path in raw_files:
             with open(file_path, 'r', encoding='utf-8') as f:
@@ -276,42 +365,16 @@ class NSTGProcessor:
             )
 
             treat_data = data.get("treatment", {})
-            
-            # --- NEW CLEANING STEP ---
-            # Flatten clinical features if they are dictionaries
-            raw_clinical_features = data.get("clinical_features", [])
-            clean_clinical_features = []
-            
-            for item in raw_clinical_features:
-                if isinstance(item, dict):
-                    c_type = item.get('type', '')
-                    c_feats = item.get('features', [])
-                    
-                    # Convert list of features to a comma-separated string
-                    if isinstance(c_feats, list):
-                        feat_str = ", ".join(str(f) for f in c_feats)
-                    else:
-                        feat_str = str(c_feats)
-                    
-                    # Combine type and features
-                    if c_type:
-                        clean_clinical_features.append(f"{c_type}: {feat_str}")
-                    else:
-                        clean_clinical_features.append(feat_str)
-                else:
-                    # If it's already a string, just add it
-                    clean_clinical_features.append(str(item))
-            # -------------------------
-
-            # Build the FULL guideline now that the schema is updated
             try:
                 guideline = Guideline(
                     title=condition,
-                    condition_name=condition,  # Explicitly added condition_name mapping
+                    condition_name=condition,
                     introduction=data.get("introduction", ""),
                     pico_elements=pico_model,
-                    clinical_features=clean_clinical_features, # Use our cleaned list here!
-                    investigations=[str(i) for i in data.get("investigations", [])], # Defensively cast to string
+                    clinical_features=_normalize_clinical_features(
+                        data.get("clinical_features", [])
+                    ),
+                    investigations=[str(i) for i in data.get("investigations", [])],
                     treatment_plan={
                         "goals": treat_data.get("goals", []),
                         "non_drug": treat_data.get("non_drug", []),
@@ -321,27 +384,49 @@ class NSTGProcessor:
                     differential_diagnoses=[str(d) for d in data.get("differential_diagnoses", [])],
                     complications=[str(c) for c in data.get("complications", [])],
                     prevention=[str(p) for p in data.get("prevention", [])],
+                    contraindications=[str(c) for c in data.get("contraindications", [])],
+                    safety_alerts=[str(a) for a in data.get("safety_alerts", [])],
                     evidence_level=EvidenceLevel.LEVEL_B,
                     recommendation_grade=RecommendationGrade.CLASS_I,
-                    source="NSTG 2022 - CC BY 4.0",
-                    source_url="[https://github.com/chisomrutherford/nigeria-clinical-guidelines-dataset](https://github.com/chisomrutherford/nigeria-clinical-guidelines-dataset)"
+                    source="NSTG 2022",
+                    source_url="https://github.com/Aybee5/nigeria-clinical-guidelines-dataset",
+                    other_investigations=_normalize_optional_text(
+                        data.get("other_investigations")
+                    ),
+                    definitive_treatment=_normalize_optional_text(
+                        data.get("definitive_treatment")
+                    ),
+                    prognosis=_normalize_optional_text(data.get("prognosis")),
                 )
                 
                 valid_guidelines.append(guideline.model_dump())
             except Exception as e:
-                print(f"Skipping {condition} due to schema mismatch: {e}")
+                self.logger.error("Skipping %s due to schema mismatch: %s", condition, e)
 
-        # Save the final, complete dataset
+        if not valid_guidelines:
+            raise RuntimeError("No complete NSTG guidelines could be merged.")
+
         final_data = {
-            "metadata": {"source": "NSTG 2022", "processed_date": datetime.now().isoformat()},
+            "metadata": {
+                "source": "NSTG 2022",
+                "dataset_url": "https://github.com/Aybee5/nigeria-clinical-guidelines-dataset",
+                "dataset_license": "MIT",
+                "processed_date": datetime.now().isoformat(),
+            },
             "guidelines": valid_guidelines
         }
         
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(final_data, f, indent=2)
             
-        print(f"Success! Rescued {len(valid_guidelines)} complete guidelines to 'all_guidelines_complete.json'")
+        self.logger.info(
+            "Merged %s complete guidelines to %s",
+            len(valid_guidelines),
+            output_path,
+        )
+        return output_path
 
 if __name__ == "__main__":
     processor = NSTGProcessor()
-    processor.process_all()
+    if processor.process_all():
+        processor.merge_guidelines()
