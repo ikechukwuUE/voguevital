@@ -22,6 +22,20 @@ The consultation screen brings case entry, quick-start scenarios, voice/report a
   <img src="4_production_cdss_with_mcp/docs/showcase/01-clinical-workspace.png" alt="Clinical consultation screen with NSTG and EPFL source attribution" width="900" />
 </p>
 
+### Clinical consultation in action (6-agent board)
+
+Live multi-agent clinical reasoning across a synthetic demo presentation — showing per-agent execution trace pills (`Specialty Router`, `Triage & Risk Specialist`, `Dual-Tier Evidence Agent`, `Specialty Consultant`, `Clinical Pharmacologist`, `Attending Physician Chief`), PICO summary, red-flag screening, and one-click `Print / PDF`, `Read`, and `Copy` controls.
+
+<p align="center">
+  <img src="4_production_cdss_with_mcp/docs/showcase/Screenshot_2026-12-24_10-04-40.png" alt="Live 6-agent clinical consultation showing agent trace pills, PICO summary, and red-flag screening" width="900" />
+</p>
+
+Side-by-side structured comparison of ranked **Differential Diagnoses** and **NSTG 2022 (Nigeria) vs EPFL Global** guideline recommendations for the same consultation.
+
+<p align="center">
+  <img src="4_production_cdss_with_mcp/docs/showcase/Screenshot_2026-12-24_10-09-36.png" alt="Side-by-side differential diagnoses table and NSTG 2022 vs EPFL Global guideline comparison" width="900" />
+</p>
+
 ### Guideline library
 
 Browse and filter the NSTG and EPFL collections, search condition names, and open a selected guideline alongside the catalog.

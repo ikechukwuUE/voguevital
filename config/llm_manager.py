@@ -499,54 +499,93 @@ def transcribe_audio(
     return {"text": text, "provider": "groq", "model": model}
 
 
+def _chunk_text_for_tts(text: str, max_chars: int = 180) -> List[str]:
+    """Split text into sentence-aware chunks small enough for Groq Orpheus TTS (avoids HTTP 413)."""
+    import re as _re
+
+    sentences = _re.split(r"(?<=[.!?])\s+", text.strip())
+    chunks: List[str] = []
+    current = ""
+    for sent in sentences:
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(sent) > max_chars:
+            # Hard-split overly long sentences on whitespace
+            words = sent.split()
+            for w in words:
+                candidate = f"{current} {w}".strip() if current else w
+                if len(candidate) <= max_chars:
+                    current = candidate
+                else:
+                    if current:
+                        chunks.append(current)
+                    current = w
+        elif not current:
+            current = sent
+        elif len(current) + 1 + len(sent) <= max_chars:
+            current = f"{current} {sent}"
+        else:
+            chunks.append(current)
+            current = sent
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _concatenate_wav_chunks(wav_list: List[bytes]) -> bytes:
+    """Concatenate multiple WAV byte buffers sharing compatible PCM headers into a single WAV."""
+    import io
+    import wave
+
+    if len(wav_list) == 1:
+        return wav_list[0]
+
+    out_buf = io.BytesIO()
+    params = None
+    with wave.open(out_buf, "wb") as out_wav:
+        for raw in wav_list:
+            with wave.open(io.BytesIO(raw), "rb") as in_wav:
+                if params is None:
+                    params = in_wav.getparams()
+                    out_wav.setparams(params)
+                out_wav.writeframes(in_wav.readframes(in_wav.getnframes()))
+    return out_buf.getvalue()
+
+
 def synthesize_speech(
     text: str,
-    voice: str = "diana",
+    voice: str = "en-NG-EzinneNeural",
     timeout: int = 30,
 ) -> Tuple[bytes, str]:
     """
     Convert clinical text into natural neural AI speech audio.
     Priority:
-      1. Groq Orpheus Neural TTS (`canopylabs/orpheus-v1-english`)
-      2. `edge_tts` (`en-US-JennyNeural`) if installed
+      1. `edge_tts` Nigerian English neural voice (`en-NG-EzinneNeural` / `en-NG-AbeoNeural`)
+      2. Chunked Groq Orpheus Neural TTS (`canopylabs/orpheus-v1-english`) with WAV concatenation
     Returns (audio_bytes, content_type).
     """
-    clean_text = " ".join(str(text or "").split())[:1800]
+    clean_text = " ".join(str(text or "").split())[:2400]
     if not clean_text:
         raise ValueError("Text for speech synthesis cannot be empty.")
 
-    cfg = load_llm_config()
-    groq_key = cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY")
+    voice_map = {
+        "ezinne": "en-NG-EzinneNeural",
+        "abeo": "en-NG-AbeoNeural",
+        "diana": "en-NG-EzinneNeural",
+        "autumn": "en-NG-EzinneNeural",
+        "hannah": "en-NG-EzinneNeural",
+    }
+    edge_voice = voice_map.get((voice or "").lower(), voice if "Neural" in (voice or "") else "en-NG-EzinneNeural")
     errors: List[str] = []
 
-    if groq_key and str(groq_key).strip():
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/audio/speech",
-                headers={
-                    "Authorization": f"Bearer {str(groq_key).strip()}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": "canopylabs/orpheus-v1-english",
-                    "input": clean_text,
-                    "voice": voice or "diana",
-                    "response_format": "wav",
-                },
-                timeout=(10, timeout),
-            )
-            if resp.status_code == 200 and resp.content:
-                return resp.content, "audio/wav"
-            errors.append(f"Groq Orpheus HTTP {resp.status_code}: {resp.text[:160]}")
-        except Exception as exc:
-            errors.append(f"Groq Orpheus error: {exc}")
-
+    # 1. Preferred: edge-tts Nigerian English neural voice (free, clear, zero 413 payload limits)
     try:
         import asyncio
         import edge_tts
 
         async def _edge() -> bytes:
-            comm = edge_tts.Communicate(clean_text, "en-US-JennyNeural")
+            comm = edge_tts.Communicate(clean_text, edge_voice)
             chunks: List[bytes] = []
             async for chunk in comm.stream():
                 if chunk.get("type") == "audio":
@@ -556,10 +595,41 @@ def synthesize_speech(
         audio = asyncio.run(_edge())
         if audio:
             return audio, "audio/mpeg"
+        errors.append("edge-tts returned empty audio")
     except ImportError:
         errors.append("edge-tts not installed")
     except Exception as exc:
         errors.append(f"edge-tts error: {exc}")
+
+    # 2. Fallback: Chunked Groq Orpheus Neural TTS with WAV concatenation
+    cfg = load_llm_config()
+    groq_key = cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY")
+    if groq_key and str(groq_key).strip():
+        groq_voice = voice.lower() if (voice or "").lower() in {"autumn", "diana", "hannah", "austin", "daniel", "troy"} else "diana"
+        wav_chunks: List[bytes] = []
+        try:
+            for part in _chunk_text_for_tts(clean_text, max_chars=180):
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/audio/speech",
+                    headers={
+                        "Authorization": f"Bearer {str(groq_key).strip()}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": "canopylabs/orpheus-v1-english",
+                        "input": part,
+                        "voice": groq_voice,
+                        "response_format": "wav",
+                    },
+                    timeout=(10, timeout),
+                )
+                if resp.status_code != 200 or not resp.content:
+                    raise RuntimeError(f"Groq Orpheus HTTP {resp.status_code}: {resp.text[:160]}")
+                wav_chunks.append(resp.content)
+            if wav_chunks:
+                return _concatenate_wav_chunks(wav_chunks), "audio/wav"
+        except Exception as exc:
+            errors.append(f"Groq Orpheus chunked error: {exc}")
 
     raise RuntimeError("Neural TTS unavailable: " + " | ".join(errors))
 
